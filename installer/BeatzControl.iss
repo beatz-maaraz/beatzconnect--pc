@@ -6,7 +6,7 @@
 ; ============================================================
 
 #define AppName      "Beatz Control"
-#define AppVersion   "2.0.0"
+#define AppVersion   "3.3.0"
 #define AppPublisher "Beatz"
 #define AppExeName   "PCControl.UI.exe"
 #define AppURL       "https://backend-n4yg.onrender.com"
@@ -87,7 +87,7 @@ Name: "firewallrule";  Description: "Configure Windows Firewall rule for local T
 
 [Files]
 ; ── Application binaries & dependencies ──────────────────────
-Source: "..\PCControl.UI\bin\Release\net8.0-windows\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\PCControl.UI\bin\Release\net8.0-windows10.0.19041.0\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\{#AppName}";           Filename: "{app}\{#AppExeName}"; WorkingDir: "{app}"
@@ -124,6 +124,7 @@ end;
 function InitializeSetup(): Boolean;
 var
   Msg: String;
+  ErrorCode: Integer;
 begin
   Result := True;
   if not IsDotNet8Installed() then
@@ -132,7 +133,7 @@ begin
            'Beatz Control requires .NET 8 to run its modern Fluent interface.' + #13#10#10 +
            'Click OK to visit the Microsoft download page, or Cancel to exit.';
     if MsgBox(Msg, mbInformation, MB_OKCANCEL) = IDOK then
-      ShellExec('open', 'https://dotnet.microsoft.com/download/dotnet/8.0', '', '', SW_SHOWNORMAL, ewNoWait, Msg);
+      ShellExec('open', 'https://dotnet.microsoft.com/download/dotnet/8.0', '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode);
     Result := False;
   end;
 end;

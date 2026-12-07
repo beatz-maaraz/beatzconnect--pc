@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Win32;
 using SocketIOClient;
 using SocketIOClient.Transport;
 
@@ -42,6 +44,31 @@ namespace PCControl.Core
 
         // ─── Stable PC identity (derived from machine name, stable across runs) ─
         private readonly string _pcId;
+        private string _secretKey = string.Empty;
+        private bool _pairedMobileActive;
+
+        // ─── Wallpaper & Delta Icon Caching ──────────────────────────────────
+        private string? _cachedWallpaperBase64;
+        private readonly HashSet<string> _sentIconKeys = new(StringComparer.OrdinalIgnoreCase);
+        private readonly object _iconLock = new();
+
+        // ─── Event-Driven Task Manager Subscription ──────────────────────────
+        private volatile bool _appsSubscribed;
+        private CancellationTokenSource? _appsLoopCts;
+
+        // ─── Proactive Telemetry State ───────────────────────────────────────
+        private string _lastPcState = "UNLOCKED";
+        private int _lastVolume = -1;
+        private bool _lastMuted;
+        private string _lastMediaTitle = string.Empty;
+        private bool _lastIsPlaying;
+        private readonly object _telemetryLock = new();
+
+        // ─── Session Persistence Path ────────────────────────────────────────
+        private static readonly string SessionFilePath = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            "BeatzConnect",
+            "relay_session.json");
 
         // ─── Public state ────────────────────────────────────────────────────
         public string RelayUrl    { get; private set; } = DefaultRelayUrl;
@@ -75,6 +102,8 @@ namespace PCControl.Core
 
             _commandProcessor = commandProcessor ?? new WebSocketAccessPointServer(0, _hardware, _audio);
             _commandProcessor.CommandExecuted += (ep, cmd) => CommandExecuted?.Invoke(ep, cmd);
+
+            LoadPersistedSession();
         }
 
         // ─── Public API ──────────────────────────────────────────────────────
@@ -83,12 +112,15 @@ namespace PCControl.Core
         public void Start()
         {
             _cts = new CancellationTokenSource();
+            StartTelemetryHooks();
             Task.Run(() => ConnectLoopAsync(_cts.Token));
         }
 
         /// <summary>Gracefully stop the connection.</summary>
         public void Stop()
         {
+            StopAppsPushLoop();
+            StopTelemetryHooks();
             _cts.Cancel();
             try { _socket?.DisconnectAsync().GetAwaiter().GetResult(); } catch { }
             IsConnected = false;
@@ -142,15 +174,15 @@ namespace PCControl.Core
             _socket.OnDisconnected += OnDisconnected;
             _socket.OnError       += (_, err) => Notify($"Socket error: {err}");
 
-            // Server → PC events
+            // Server → PC events (Unified Command Handler)
             _socket.On("registered",     OnRegistered);
             _socket.On("pc-registered",  OnRegistered);
-            _socket.On("command",        OnCommand);
-            _socket.On("trackpad-move",  OnTrackpadMove);
-            _socket.On("mouse-click",    OnMouseClick);
-            _socket.On("mouse-scroll",   OnMouseScroll);
-            _socket.On("volume-change",  OnVolumeChange);
-            _socket.On("control-event",  OnControlEvent);
+            _socket.On("command",        resp => HandleUnifiedCommand(resp));
+            _socket.On("control-event",  resp => HandleUnifiedCommand(resp));
+            _socket.On("trackpad-move",  resp => HandleUnifiedCommand(resp, "TRACKPAD_MOVE"));
+            _socket.On("mouse-click",    resp => HandleUnifiedCommand(resp, "MOUSE_CLICK"));
+            _socket.On("mouse-scroll",   resp => HandleUnifiedCommand(resp, "SCROLL"));
+            _socket.On("volume-change",  resp => HandleUnifiedCommand(resp, "VOLUME_CHANGE"));
             _socket.On("mobile_joined",  OnMobileJoined);
             _socket.On("mobile_left",    OnMobileLeft);
             _socket.On("device_info",    resp => OnTelemetryReceived(resp));
@@ -192,9 +224,11 @@ namespace PCControl.Core
             {
                 await _socket!.EmitAsync("pc-register", new
                 {
-                    pcId    = _pcId,
-                    pcName  = Environment.MachineName,
-                    version = "2.0"
+                    pcId      = _pcId,
+                    pcName    = Environment.MachineName,
+                    version   = "2.0",
+                    roomId    = string.IsNullOrEmpty(RoomId) ? null : RoomId,
+                    secretKey = string.IsNullOrEmpty(_secretKey) ? null : _secretKey
                 });
             }
             catch (Exception ex)
@@ -206,6 +240,8 @@ namespace PCControl.Core
         private void OnDisconnected(object? sender, string reason)
         {
             IsConnected = false;
+            StopAppsPushLoop();
+            ClearSentIcons();
             ConnectionChanged?.Invoke(false);
             Notify($"Disconnected: {reason}");
         }
@@ -217,15 +253,47 @@ namespace PCControl.Core
                 var data  = resp.GetValue<JsonElement>(0);
                 RoomId    = data.TryGetProperty("roomId",  out var r) ? r.GetString() ?? _pcId : _pcId;
                 string id = data.TryGetProperty("pcId",    out var p) ? p.GetString() ?? _pcId : _pcId;
+                if (data.TryGetProperty("secretKey", out var sk) && !string.IsNullOrEmpty(sk.GetString()))
+                {
+                    _secretKey = sk.GetString()!;
+                }
+                SavePersistedSession();
                 Notify($"Registered ✓  Room: {RoomId}  |  PC ID: {id}");
                 ConnectionChanged?.Invoke(true);
             }
             catch
             {
-                RoomId = _pcId;
+                if (string.IsNullOrEmpty(RoomId)) RoomId = _pcId;
                 Notify($"Registered (fallback room: {RoomId})");
                 ConnectionChanged?.Invoke(true);
             }
+
+            // Re-emit mobile-connected acknowledgement automatically if a paired mobile session is active
+            if (_pairedMobileActive && _socket?.Connected == true)
+            {
+                _ = _socket.EmitAsync("mobile-connected", new
+                {
+                    pcId      = _pcId,
+                    roomId    = RoomId,
+                    secretKey = _secretKey,
+                    status    = "reconnected"
+                });
+            }
+
+            // Extract & cache wallpaper once on startup/connect and emit via pc-state
+            _ = Task.Run(() =>
+            {
+                _cachedWallpaperBase64 ??= _hardware.GetWallpaperBase64();
+                if (!string.IsNullOrEmpty(_cachedWallpaperBase64) && _socket?.Connected == true)
+                {
+                    _ = _socket.EmitAsync("pc-state", new
+                    {
+                        pcId      = _pcId,
+                        type      = "WALLPAPER",
+                        wallpaper = _cachedWallpaperBase64
+                    });
+                }
+            });
         }
 
         private void OnMobileJoined(SocketIOResponse resp)
@@ -239,6 +307,9 @@ namespace PCControl.Core
                     devName = mnProp.GetString() ?? "";
 
                 if (string.IsNullOrWhiteSpace(devName)) devName = $"Mobile ({mobId.Substring(0, Math.Min(5, mobId.Length))})";
+
+                _pairedMobileActive = true;
+                ClearSentIcons();
 
                 _commandProcessor.CurrentDevice.IsConnected = true;
                 _commandProcessor.CurrentDevice.DeviceName = devName;
@@ -261,6 +332,9 @@ namespace PCControl.Core
         {
             try
             {
+                _pairedMobileActive = false;
+                StopAppsPushLoop();
+                ClearSentIcons();
                 _commandProcessor.CurrentDevice.IsConnected = false;
                 _commandProcessor.CurrentDevice.DeviceName = "Disconnected";
                 _commandProcessor.CurrentDevice.Endpoint = "";
@@ -292,12 +366,28 @@ namespace PCControl.Core
             try
             {
                 var (resW, resH) = _hardware.GetScreenResolution();
+                bool muted = _audio.GetMute();
+                int vol = _audio.GetMasterVolumePercent();
+                string pcState, mediaTitle;
+                bool isPlaying;
+                lock (_telemetryLock)
+                {
+                    _lastVolume = vol;
+                    _lastMuted = muted;
+                    pcState = _lastPcState;
+                    mediaTitle = _lastMediaTitle;
+                    isPlaying = _lastIsPlaying;
+                }
                 _ = _socket.EmitAsync("pc-state", new
                 {
                     pcId        = _pcId,
                     pcName      = Environment.MachineName,
-                    volume      = _audio.GetMasterVolumePercent(),
-                    isMuted     = _audio.GetMute(),
+                    pcState     = pcState,
+                    volume      = vol,
+                    muted       = muted,
+                    isMuted     = muted,
+                    mediaTitle  = mediaTitle,
+                    isPlaying   = isPlaying,
                     resolution  = $"{resW}x{resH}",
                     status      = "online",
                     timestamp   = DateTime.UtcNow.ToString("O")
@@ -306,157 +396,177 @@ namespace PCControl.Core
             catch { }
         }
 
-        private void OnTrackpadMove(SocketIOResponse resp)
-        {
-            try
-            {
-                var payload = resp.GetValue<JsonElement>(0);
-                int dx = payload.TryGetProperty("dx", out var x) ? (int)Math.Round(x.GetDouble()) : 0;
-                int dy = payload.TryGetProperty("dy", out var y) ? (int)Math.Round(y.GetDouble()) : 0;
-                PacketCount++;
-                PacketReceived?.Invoke();
-                _hardware.MoveMouseRelative(dx, dy);
-                CommandExecuted?.Invoke("relay", $"Move ({dx}, {dy})");
-            }
-            catch (Exception ex)
-            {
-                Notify($"TrackpadMove error: {ex.Message}");
-            }
-        }
+        // ─── Unified Command Handler ─────────────────────────────────────────
 
-        private void OnMouseClick(SocketIOResponse resp)
-        {
-            try
-            {
-                var payload = resp.GetValue<JsonElement>(0);
-                string btn = payload.TryGetProperty("button", out var b) ? b.GetString() ?? "left" : "left";
-                string st = payload.TryGetProperty("state", out var s) ? s.GetString() ?? "tap" : "tap";
-                PacketCount++;
-                PacketReceived?.Invoke();
-
-                MouseButton button = btn.ToLowerInvariant() switch
-                {
-                    "right" => MouseButton.Right,
-                    "middle" => MouseButton.Middle,
-                    _ => MouseButton.Left
-                };
-
-                if (st.Equals("double", StringComparison.OrdinalIgnoreCase))
-                    _hardware.MouseDoubleClick(button);
-                else if (st.Equals("down", StringComparison.OrdinalIgnoreCase))
-                    _hardware.MouseButtonDown(button);
-                else if (st.Equals("up", StringComparison.OrdinalIgnoreCase))
-                    _hardware.MouseButtonUp(button);
-                else
-                    _hardware.MouseClick(button);
-
-                CommandExecuted?.Invoke("relay", $"Click {button} ({st})");
-            }
-            catch (Exception ex)
-            {
-                Notify($"MouseClick error: {ex.Message}");
-            }
-        }
-
-        private void OnMouseScroll(SocketIOResponse resp)
-        {
-            try
-            {
-                var payload = resp.GetValue<JsonElement>(0);
-                double delta = 0;
-                if (payload.TryGetProperty("deltaY", out var dy)) delta = dy.GetDouble();
-                else if (payload.TryGetProperty("delta", out var d)) delta = d.GetDouble();
-
-                PacketCount++;
-                PacketReceived?.Invoke();
-
-                int scrollDelta = (int)Math.Round(-delta * 1.5);
-                _hardware.MouseScrollVertical(scrollDelta);
-                CommandExecuted?.Invoke("relay", $"Scroll {scrollDelta}");
-            }
-            catch (Exception ex)
-            {
-                Notify($"MouseScroll error: {ex.Message}");
-            }
-        }
-
-        private void OnVolumeChange(SocketIOResponse resp)
-        {
-            try
-            {
-                var payload = resp.GetValue<JsonElement>(0);
-                if (payload.TryGetProperty("mute", out var m) && m.ValueKind == JsonValueKind.True)
-                {
-                    _audio.SetMute(true);
-                    CommandExecuted?.Invoke("relay", "Volume Muted");
-                }
-                else
-                {
-                    int level = 50;
-                    if (payload.TryGetProperty("level", out var l)) level = l.GetInt32();
-                    else if (payload.TryGetProperty("percent", out var p)) level = p.GetInt32();
-
-                    _audio.SetMasterVolumePercent(level);
-                    if (payload.TryGetProperty("mute", out var m2) && m2.ValueKind == JsonValueKind.False)
-                        _audio.SetMute(false);
-
-                    CommandExecuted?.Invoke("relay", $"Volume Set {level}%");
-                }
-                PacketCount++;
-                PacketReceived?.Invoke();
-            }
-            catch (Exception ex)
-            {
-                Notify($"VolumeChange error: {ex.Message}");
-            }
-        }
-
-        private void OnControlEvent(SocketIOResponse resp)
-        {
-            try
-            {
-                var payload = resp.GetValue<JsonElement>(0);
-                string rawJson = payload.GetRawText();
-                PacketCount++;
-                PacketReceived?.Invoke();
-                string result = _commandProcessor.ExecuteCommandPayload(rawJson, "relay");
-            }
-            catch (Exception ex)
-            {
-                Notify($"ControlEvent error: {ex.Message}");
-            }
-        }
-
-        private void OnCommand(SocketIOResponse resp)
+        private void HandleUnifiedCommand(SocketIOResponse resp, string? defaultType = null)
         {
             string? requestId = null;
             try
             {
-                var    payload = resp.GetValue<JsonElement>(0);
+                var payload = resp.GetValue<JsonElement>(0);
                 requestId = payload.TryGetProperty("requestId", out var rid) ? rid.GetString() : null;
-                string rawJson = payload.GetRawText();
+                string rawType = payload.TryGetProperty("type", out var tProp) && tProp.ValueKind == JsonValueKind.String
+                    ? (tProp.GetString() ?? string.Empty)
+                    : string.Empty;
+                if (string.IsNullOrWhiteSpace(rawType) &&
+                    payload.TryGetProperty("action", out var actProp) &&
+                    actProp.ValueKind == JsonValueKind.String)
+                {
+                    rawType = actProp.GetString() ?? string.Empty;
+                }
+                if (string.IsNullOrWhiteSpace(rawType))
+                {
+                    rawType = defaultType ?? string.Empty;
+                }
+                string cmdType = rawType.Trim().ToUpperInvariant();
 
                 PacketCount++;
                 PacketReceived?.Invoke();
 
-                string result = _commandProcessor.ExecuteCommandPayload(rawJson, "relay");
-
-                _ = _socket?.EmitAsync("command_result", new
+                switch (cmdType)
                 {
-                    pcId      = _pcId,
-                    requestId = requestId,
-                    result    = JsonSerializer.Deserialize<object>(result)
-                });
+                    case "TRACKPAD_MOVE":
+                    case "MOUSE_MOVE":
+                    {
+                        int dx = payload.TryGetProperty("dx", out var x) ? (int)Math.Round(x.GetDouble()) : 0;
+                        int dy = payload.TryGetProperty("dy", out var y) ? (int)Math.Round(y.GetDouble()) : 0;
+                        _hardware.MoveMouseRelative(dx, dy);
+                        CommandExecuted?.Invoke("relay", $"Move ({dx}, {dy})");
+                        EmitCommandResult(requestId, new { status = "ok", type = cmdType });
+                        break;
+                    }
+
+                    case "MOUSE_CLICK":
+                    {
+                        string btn = payload.TryGetProperty("button", out var b) ? b.GetString() ?? "left" : "left";
+                        string st = payload.TryGetProperty("state", out var s) ? s.GetString() ?? "tap" : "tap";
+                        MouseButton button = btn.ToLowerInvariant() switch
+                        {
+                            "right"  => MouseButton.Right,
+                            "middle" => MouseButton.Middle,
+                            _        => MouseButton.Left
+                        };
+
+                        if (st.Equals("double", StringComparison.OrdinalIgnoreCase))
+                            _hardware.MouseDoubleClick(button);
+                        else if (st.Equals("down", StringComparison.OrdinalIgnoreCase))
+                            _hardware.MouseButtonDown(button);
+                        else if (st.Equals("up", StringComparison.OrdinalIgnoreCase))
+                            _hardware.MouseButtonUp(button);
+                        else
+                            _hardware.MouseClick(button);
+
+                        CommandExecuted?.Invoke("relay", $"Click {button} ({st})");
+                        EmitCommandResult(requestId, new { status = "ok", type = cmdType });
+                        break;
+                    }
+
+                    case "SCROLL":
+                    case "MOUSE_SCROLL":
+                    {
+                        double delta = 0;
+                        if (payload.TryGetProperty("deltaY", out var dy)) delta = dy.GetDouble();
+                        else if (payload.TryGetProperty("delta", out var d)) delta = d.GetDouble();
+
+                        int scrollDelta = (int)Math.Round(-delta * 1.5);
+                        _hardware.MouseScrollVertical(scrollDelta);
+                        CommandExecuted?.Invoke("relay", $"Scroll {scrollDelta}");
+                        EmitCommandResult(requestId, new { status = "ok", type = cmdType });
+                        break;
+                    }
+
+                    case "VOLUME_CHANGE":
+                    {
+                        if (payload.TryGetProperty("mute", out var m) && m.ValueKind == JsonValueKind.True)
+                        {
+                            _audio.SetMute(true);
+                            CommandExecuted?.Invoke("relay", "Volume Muted");
+                        }
+                        else
+                        {
+                            int level = 50;
+                            if (payload.TryGetProperty("level", out var l)) level = l.GetInt32();
+                            else if (payload.TryGetProperty("percent", out var p)) level = p.GetInt32();
+
+                            _audio.SetMasterVolumePercent(level);
+                            if (payload.TryGetProperty("mute", out var m2) && m2.ValueKind == JsonValueKind.False)
+                                _audio.SetMute(false);
+
+                            CommandExecuted?.Invoke("relay", $"Volume Set {level}%");
+                        }
+                        EmitCommandResult(requestId, new { status = "ok", type = cmdType });
+                        break;
+                    }
+
+                    case "GET_WALLPAPER":
+                    {
+                        _cachedWallpaperBase64 = _hardware.GetWallpaperBase64() ?? _cachedWallpaperBase64;
+                        EmitCommandResult(requestId, new
+                        {
+                            status    = !string.IsNullOrEmpty(_cachedWallpaperBase64) ? "ok" : "error",
+                            type      = "WALLPAPER",
+                            wallpaper = _cachedWallpaperBase64 ?? string.Empty
+                        });
+                        break;
+                    }
+
+                    case "APP_LIST":
+                    case "GET_APPS":
+                    case "SUBSCRIBE_APPS":
+                    {
+                        bool subscribe = true;
+                        if (payload.TryGetProperty("subscribe", out var subProp) && subProp.ValueKind == JsonValueKind.False)
+                            subscribe = false;
+                        else if (payload.TryGetProperty("enabled", out var enProp) && enProp.ValueKind == JsonValueKind.False)
+                            subscribe = false;
+
+                        bool forceFullIcons =
+                            (payload.TryGetProperty("fullIcons", out var fiProp) && fiProp.ValueKind == JsonValueKind.True) ||
+                            (payload.TryGetProperty("force", out var fProp) && fProp.ValueKind == JsonValueKind.True);
+
+                        if (subscribe) StartAppsPushLoop();
+                        else StopAppsPushLoop();
+
+                        var appPayload = BuildDeltaAppListPayload(forceFullIcons);
+                        EmitCommandResult(requestId, appPayload);
+                        break;
+                    }
+
+                    case "UNSUBSCRIBE_APPS":
+                    {
+                        StopAppsPushLoop();
+                        EmitCommandResult(requestId, new { status = "ok", type = "UNSUBSCRIBE_APPS" });
+                        break;
+                    }
+
+                    default:
+                    {
+                        string rawJson = payload.GetRawText();
+                        string result = _commandProcessor.ExecuteCommandPayload(rawJson, "relay");
+                        object? parsedResult = string.IsNullOrWhiteSpace(result)
+                            ? new { status = "ok", type = cmdType }
+                            : JsonSerializer.Deserialize<object>(result);
+                        EmitCommandResult(requestId, parsedResult);
+                        break;
+                    }
+                }
             }
             catch (Exception ex)
             {
-                _ = _socket?.EmitAsync("command_result", new
-                {
-                    pcId      = _pcId,
-                    requestId = requestId,
-                    result    = new { status = "error", message = ex.Message }
-                });
+                Notify($"Command error: {ex.Message}");
+                EmitCommandResult(requestId, new { status = "error", message = ex.Message });
             }
+        }
+
+        private void EmitCommandResult(string? requestId, object? result)
+        {
+            if (_socket?.Connected != true) return;
+            _ = _socket.EmitAsync("command_result", new
+            {
+                pcId      = _pcId,
+                requestId = requestId,
+                result    = result
+            });
         }
 
         private async void OnPing(SocketIOResponse resp)
@@ -467,6 +577,246 @@ namespace PCControl.Core
                 {
                     pcId = _pcId,
                     time = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+                });
+            }
+        }
+
+        // ─── Delta Icon Caching & Event-Driven Task Manager ──────────────────
+
+        private void ClearSentIcons()
+        {
+            lock (_iconLock) _sentIconKeys.Clear();
+        }
+
+        private object BuildDeltaAppListPayload(bool forceFullIcons = false)
+        {
+            var (apps, allIcons) = _hardware.GetTaskManagerProcessesWithIcons();
+            var deltaIcons = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+            lock (_iconLock)
+            {
+                if (forceFullIcons)
+                {
+                    _sentIconKeys.Clear();
+                }
+                foreach (var kvp in allIcons)
+                {
+                    if (_sentIconKeys.Add(kvp.Key))
+                    {
+                        deltaIcons[kvp.Key] = kvp.Value;
+                    }
+                }
+            }
+
+            int appCount = 0, bgCount = 0, sysCount = 0;
+            double totalMemMb = 0, totalCpuPct = 0;
+            foreach (var p in apps)
+            {
+                if (p.category == "app") appCount++;
+                else if (p.category == "background") bgCount++;
+                else sysCount++;
+                totalMemMb += p.memoryUsageMb;
+                totalCpuPct += p.cpuUsage;
+            }
+
+            return new
+            {
+                status = "ok",
+                type   = "APP_LIST",
+                apps,
+                icons  = deltaIcons,
+                summary = new
+                {
+                    totalCount      = apps.Count,
+                    appCount,
+                    backgroundCount = bgCount,
+                    systemCount     = sysCount,
+                    totalMemoryMb   = Math.Round(totalMemMb, 1),
+                    totalCpuPercent = Math.Round(Math.Clamp(totalCpuPct, 0.0, 100.0), 1),
+                    cpuCount        = Environment.ProcessorCount
+                }
+            };
+        }
+
+        private void StartAppsPushLoop()
+        {
+            if (_appsSubscribed) return;
+            _appsSubscribed = true;
+            _appsLoopCts?.Cancel();
+            _appsLoopCts = new CancellationTokenSource();
+            var ct = _appsLoopCts.Token;
+
+            _ = Task.Run(async () =>
+            {
+                while (!ct.IsCancellationRequested && _appsSubscribed)
+                {
+                    try
+                    {
+                        await Task.Delay(1500, ct);
+                        if (!_appsSubscribed || _socket?.Connected != true) continue;
+                        var payload = BuildDeltaAppListPayload();
+                        EmitCommandResult(null, payload);
+                    }
+                    catch (OperationCanceledException) { break; }
+                    catch { }
+                }
+            }, ct);
+        }
+
+        private void StopAppsPushLoop()
+        {
+            _appsSubscribed = false;
+            try { _appsLoopCts?.Cancel(); } catch { }
+        }
+
+        // ─── Session Persistence ─────────────────────────────────────────────
+
+        private void LoadPersistedSession()
+        {
+            try
+            {
+                if (File.Exists(SessionFilePath))
+                {
+                    var json = File.ReadAllText(SessionFilePath);
+                    var doc = JsonSerializer.Deserialize<JsonElement>(json);
+                    if (doc.TryGetProperty("roomId", out var r) && r.ValueKind == JsonValueKind.String)
+                        RoomId = r.GetString() ?? string.Empty;
+                    if (doc.TryGetProperty("secretKey", out var sk) && sk.ValueKind == JsonValueKind.String)
+                        _secretKey = sk.GetString() ?? string.Empty;
+                }
+            }
+            catch { }
+
+            if (string.IsNullOrWhiteSpace(RoomId))
+            {
+                RoomId = _pcId;
+                SavePersistedSession();
+            }
+        }
+
+        private void SavePersistedSession()
+        {
+            try
+            {
+                string? dir = Path.GetDirectoryName(SessionFilePath);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                var json = JsonSerializer.Serialize(new { roomId = RoomId, secretKey = _secretKey });
+                File.WriteAllText(SessionFilePath, json);
+            }
+            catch { }
+        }
+
+        // ─── Proactive pc-state Telemetry (Volume, Lock, Media) ──────────────
+
+        private CancellationTokenSource? _mediaPollCts;
+
+        private void StartTelemetryHooks()
+        {
+            _lastVolume = _audio.GetMasterVolumePercent();
+            _lastMuted  = _audio.GetMute();
+
+            SystemEvents.SessionSwitch += OnSessionSwitch;
+            _audio.VolumeChanged       += OnAudioVolumeChanged;
+            _audio.StartVolumeNotifications();
+
+            _mediaPollCts?.Cancel();
+            _mediaPollCts = new CancellationTokenSource();
+            _ = PollGsmtcMediaLoopAsync(_mediaPollCts.Token);
+        }
+
+        private void StopTelemetryHooks()
+        {
+            try { SystemEvents.SessionSwitch -= OnSessionSwitch; } catch { }
+            try { _audio.VolumeChanged -= OnAudioVolumeChanged; } catch { }
+            _audio.StopVolumeNotifications();
+            try { _mediaPollCts?.Cancel(); } catch { }
+        }
+
+        private void OnSessionSwitch(object sender, SessionSwitchEventArgs e)
+        {
+            if (e.Reason == SessionSwitchReason.SessionLock)
+                UpdateAndPushTelemetry(pcState: "LOCKED");
+            else if (e.Reason == SessionSwitchReason.SessionUnlock)
+                UpdateAndPushTelemetry(pcState: "UNLOCKED");
+        }
+
+        private void OnAudioVolumeChanged(int volume, bool muted)
+        {
+            UpdateAndPushTelemetry(volume: volume, muted: muted);
+        }
+
+        private async Task PollGsmtcMediaLoopAsync(CancellationToken ct)
+        {
+            try
+            {
+                var manager = await Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager.RequestAsync();
+                while (!ct.IsCancellationRequested)
+                {
+                    try
+                    {
+                        var session = manager.GetCurrentSession();
+                        string title = string.Empty;
+                        bool isPlaying = false;
+
+                        if (session != null)
+                        {
+                            var playback = session.GetPlaybackInfo();
+                            isPlaying = playback?.PlaybackStatus ==
+                                Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
+                            var props = await session.TryGetMediaPropertiesAsync();
+                            title = props?.Title ?? string.Empty;
+                        }
+
+                        UpdateAndPushTelemetry(mediaTitle: title, isPlaying: isPlaying);
+                    }
+                    catch { }
+
+                    await Task.Delay(1500, ct);
+                }
+            }
+            catch { }
+        }
+
+        private void UpdateAndPushTelemetry(
+            string? pcState = null,
+            int? volume = null,
+            bool? muted = null,
+            string? mediaTitle = null,
+            bool? isPlaying = null)
+        {
+            bool changed = false;
+            string curPcState;
+            int curVol;
+            bool curMuted;
+            string curMedia;
+            bool curPlaying;
+
+            lock (_telemetryLock)
+            {
+                if (pcState != null && pcState != _lastPcState) { _lastPcState = pcState; changed = true; }
+                if (volume.HasValue && volume.Value != _lastVolume) { _lastVolume = volume.Value; changed = true; }
+                if (muted.HasValue && muted.Value != _lastMuted) { _lastMuted = muted.Value; changed = true; }
+                if (mediaTitle != null && mediaTitle != _lastMediaTitle) { _lastMediaTitle = mediaTitle; changed = true; }
+                if (isPlaying.HasValue && isPlaying.Value != _lastIsPlaying) { _lastIsPlaying = isPlaying.Value; changed = true; }
+
+                curPcState = _lastPcState;
+                curVol     = _lastVolume;
+                curMuted   = _lastMuted;
+                curMedia   = _lastMediaTitle;
+                curPlaying = _lastIsPlaying;
+            }
+
+            if (changed && _socket?.Connected == true)
+            {
+                _ = _socket.EmitAsync("pc-state", new
+                {
+                    pcId       = _pcId,
+                    pcState    = curPcState,
+                    volume     = curVol,
+                    muted      = curMuted,
+                    mediaTitle = curMedia,
+                    isPlaying  = curPlaying,
+                    timestamp  = DateTime.UtcNow.ToString("O")
                 });
             }
         }

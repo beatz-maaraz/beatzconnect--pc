@@ -1,10 +1,10 @@
 {
-  "name": "beatz-control",
-  "productName": "Beatz Control",
-  "version": "2.0.0",
-  "description": "Windows PC Companion Application with Zero-Latency Mobile Control",
+  "name": "beatzconnect",
+  "productName": "BeatzConnect",
+  "version": "3.3.0",
+  "description": "BeatzConnect Windows PC Companion & Low-Latency Automation Suite",
   "main": "main.js",
-  "author": "Beatz Control Technologies",
+  "author": "BeatzConnect Technologies",
   "scripts": {
     "start": "electron .",
     "pack": "electron-builder --dir",
@@ -19,7 +19,7 @@
   },
   "build": {
     "appId": "com.beatzcontrol.companion",
-    "productName": "Beatz Control",
+    "productName": "BeatzConnect",
     "directories": {
       "output": "../dist/Installer"
     },
@@ -30,15 +30,15 @@
     "nsis": {
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
-      "perMachine": true,
+      "perMachine": false,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
-      "shortcutName": "Beatz Control",
+      "shortcutName": "BeatzConnect",
       "include": "installer.nsh"
     },
     "extraResources": [
       {
-        "from": "../PCControl.Service/bin/Release/net8.0-windows/win-x64/publish",
+        "from": "../PCControl.Service/bin/Release/net8.0-windows10.0.19041.0/win-x64/publish",
         "to": "backend",
         "filter": [
           "**/*"
@@ -47,4 +47,3 @@
     ]
   }
 }
-

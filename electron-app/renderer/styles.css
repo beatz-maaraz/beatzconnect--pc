@@ -196,11 +196,19 @@ body {
   border-radius: 50%;
   background-color: var(--state-success);
   box-shadow: 0 0 8px var(--state-success);
+  transition: all 0.3s ease;
+}
+
+@keyframes pulseStatusDot {
+  0% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.35; transform: scale(0.8); }
+  100% { opacity: 1; transform: scale(1); }
 }
 
 .status-dot.connecting {
   background-color: var(--state-warning);
   box-shadow: 0 0 8px var(--state-warning);
+  animation: pulseStatusDot 1.2s infinite ease-in-out;
 }
 
 .status-dot.disconnected {

@@ -218,16 +218,40 @@ window.pcControlApi.onWindowStateChange?.((state) => {
 // ─────────────────────────────────────────────────────────────
 // 5. LIVE ZERO-LATENCY HANDSHAKE & IPC TELEMETRY
 // ─────────────────────────────────────────────────────────────
+window.pcControlApi.onConnectionStatus?.((info) => {
+  if (info.status === 'connected') {
+    appendLog('success', 'Connected to BeatzConnect backend service.');
+    // Top status indicator reflects device connection
+    if (currentState && currentState.isConnected) {
+      if (statusDot) statusDot.className = 'status-dot';
+      if (ipcStatusLabel) ipcStatusLabel.textContent = 'Connected';
+    } else {
+      if (statusDot) statusDot.className = 'status-dot disconnected';
+      if (ipcStatusLabel) ipcStatusLabel.textContent = 'Not Connected';
+    }
+  } else if (info.status === 'connecting') {
+    if (statusDot) statusDot.className = 'status-dot disconnected';
+    if (ipcStatusLabel) ipcStatusLabel.textContent = 'Not Connected';
+    if (telemetryIpc) telemetryIpc.textContent = 'Connecting...';
+    appendLog('warning', info.message || 'Connecting to backend service...');
+  } else {
+    if (statusDot) statusDot.className = 'status-dot disconnected';
+    if (ipcStatusLabel) ipcStatusLabel.textContent = 'Not Connected';
+    if (telemetryIpc) telemetryIpc.textContent = 'Disconnected';
+  }
+});
+
 window.pcControlApi.onHandshakeVerified?.((data) => {
   const lat = data.latencyMs ? `${data.latencyMs}ms` : '<1ms';
-  if (statusDot) {
-    statusDot.className = 'status-dot';
-  }
-  if (ipcStatusLabel) {
-    ipcStatusLabel.textContent = `Connected • ${lat}`;
-  }
   if (telemetryIpc) {
     telemetryIpc.textContent = `${lat} (${data.protocol || 'Loopback'})`;
+  }
+  if (currentState && currentState.isConnected) {
+    if (statusDot) statusDot.className = 'status-dot';
+    if (ipcStatusLabel) ipcStatusLabel.textContent = 'Connected';
+  } else {
+    if (statusDot) statusDot.className = 'status-dot disconnected';
+    if (ipcStatusLabel) ipcStatusLabel.textContent = 'Not Connected';
   }
   appendLog('success', `Zero-latency IPC Handshake verified over ${data.protocol || 'WebSocket'} in ${lat}`);
 });
@@ -376,19 +400,18 @@ function renderState(state) {
   if (!state) return;
   currentState = state;
 
-  // IPC Badge
-  if (state.serviceRunning) {
+  // Top Status Badge: Only show 'Connected' when device is connected
+  if (state.isConnected) {
     if (statusDot) statusDot.className = 'status-dot';
-    const lat = state.handshakeLatencyMs ? `${state.handshakeLatencyMs}ms` : '<1ms';
-    if (ipcStatusLabel) ipcStatusLabel.textContent = `Connected • ${lat}`;
+    if (ipcStatusLabel) ipcStatusLabel.textContent = 'Connected';
   } else {
-    if (statusDot) statusDot.className = 'status-dot connecting';
-    if (ipcStatusLabel) ipcStatusLabel.textContent = 'Connecting...';
+    if (statusDot) statusDot.className = 'status-dot disconnected';
+    if (ipcStatusLabel) ipcStatusLabel.textContent = 'Not Connected';
   }
 
   // Connection State & Device Hardware
   const isConn = state.isConnected;
-  const dName = isConn ? (state.deviceName || 'Samsung Galaxy S24 Ultra') : 'No Device Connected';
+  const dName = isConn ? (state.deviceName || 'Mobile Device') : 'No Device Connected';
 
   if (sidebarDeviceName) sidebarDeviceName.textContent = dName;
   if (mainHeaderDeviceName) mainHeaderDeviceName.textContent = dName;
@@ -410,15 +433,15 @@ function renderState(state) {
   } else {
     deviceGlanceCard?.classList.remove('connected');
     if (sidebarConnDot) sidebarConnDot.className = 'status-indicator-dot';
-    if (sidebarConnText) sidebarConnText.textContent = 'Awaiting pairing...';
+    if (sidebarConnText) sidebarConnText.textContent = 'Not Connected';
     
     if (heroConnStateTag) {
-      heroConnStateTag.textContent = 'SEARCHING FOR PHONE';
-      heroConnStateTag.style.background = 'rgba(245, 158, 11, 0.15)';
-      heroConnStateTag.style.color = '#fcd34d';
+      heroConnStateTag.textContent = 'NOT CONNECTED';
+      heroConnStateTag.style.background = 'rgba(239, 68, 68, 0.15)';
+      heroConnStateTag.style.color = '#f87171';
     }
     if (heroDeviceDesc) {
-      heroDeviceDesc.textContent = 'Awaiting companion connection. Pair the mobile app on your local Wi-Fi or via the secure cloud relay to enable remote control, audio sync, and instant notifications.';
+      heroDeviceDesc.textContent = 'Awaiting companion connection. Pair your mobile phone over Wi-Fi or hotspot to enable remote control, audio sync, and instant automation.';
     }
   }
 
@@ -454,15 +477,15 @@ function renderState(state) {
     else ringProgress.style.stroke = '#10B981';
   }
 
-  // Relay State
-  if (state.relayConnected) {
-    if (relayStatusText) relayStatusText.textContent = 'Relay Online';
-    if (valRelay) valRelay.textContent = state.relayRoomId ? state.relayRoomId.substring(0, 10) : 'Active';
-    if (telemetryRoomId) telemetryRoomId.textContent = state.relayRoomId || 'Render Cloud';
+  // Service & Local AP State
+  if (state.serviceRunning) {
+    if (relayStatusText) relayStatusText.textContent = 'Local AP Active';
+    if (valRelay) valRelay.textContent = 'Port 8080';
+    if (telemetryRoomId) telemetryRoomId.textContent = 'Active (Port 8080)';
   } else {
-    if (relayStatusText) relayStatusText.textContent = 'Relay Ready';
-    if (valRelay) valRelay.textContent = 'backend-n4yg';
-    if (telemetryRoomId) telemetryRoomId.textContent = state.relayRoomId || 'backend-n4yg';
+    if (relayStatusText) relayStatusText.textContent = 'Service Offline';
+    if (valRelay) valRelay.textContent = 'Offline';
+    if (telemetryRoomId) telemetryRoomId.textContent = 'Offline';
   }
 
   // Toggles
@@ -522,9 +545,9 @@ btnCheckUpdatesNow?.addEventListener('click', async () => {
     showUpdateBanner(`New Release v${res.latestVersion}`, res.releaseNotes, false);
   } else {
     appendLog('success', 'Client is operating on the latest release build.');
-    if (updateStatusBadge) updateStatusBadge.textContent = 'Up to date (v2.0.0)';
+    if (updateStatusBadge) updateStatusBadge.textContent = 'Up to date (v3.0.0)';
     setTimeout(() => {
-      if (updateStatusBadge) updateStatusBadge.textContent = 'v2.0.0 (Latest)';
+      if (updateStatusBadge) updateStatusBadge.textContent = 'v3.0.0 (Latest)';
     }, 3000);
   }
 });

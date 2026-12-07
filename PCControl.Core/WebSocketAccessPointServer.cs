@@ -18,8 +18,8 @@ namespace PCControl.Core
     public class CommandPacket
     {
         public string? type { get; set; }
-        public int? dx { get; set; }
-        public int? dy { get; set; }
+        public double? dx { get; set; }
+        public double? dy { get; set; }
         public int? x { get; set; }
         public int? y { get; set; }
         public string? button { get; set; }
@@ -37,6 +37,8 @@ namespace PCControl.Core
         public long? hwnd { get; set; }
         public int? pid { get; set; }
         public int? level { get; set; }
+        public double? sensitivity { get; set; }
+        public bool? autoStart { get; set; }
         public string? deviceName { get; set; }
         public string? model { get; set; }
         public int? battery { get; set; }
@@ -253,6 +255,12 @@ namespace PCControl.Core
                 int opcode = header[0] & 0x0F;
                 if (opcode == 0x8) // Connection Close
                 {
+                    try
+                    {
+                        await stream.WriteAsync(new byte[] { 0x88, 0x00 }, 0, 2, ct);
+                        await stream.FlushAsync(ct);
+                    }
+                    catch { }
                     break;
                 }
 
@@ -343,8 +351,9 @@ namespace PCControl.Core
             else
             {
                 frame.Add(127);
+                long len64 = payload.Length;
                 for (int i = 7; i >= 0; i--)
-                    frame.Add((byte)((payload.Length >> (8 * i)) & 0xFF));
+                    frame.Add((byte)((len64 >> (8 * i)) & 0xFF));
             }
 
             frame.AddRange(payload);
@@ -403,7 +412,7 @@ namespace PCControl.Core
                 if (payload.StartsWith("{") && payload.EndsWith("}"))
                 {
                     CommandPacket? packet = JsonSerializer.Deserialize<CommandPacket>(payload);
-                    if (packet != null && !string.IsNullOrEmpty(packet.type))
+                    if (packet != null && (!string.IsNullOrEmpty(packet.type) || !string.IsNullOrEmpty(packet.action)))
                     {
                         return HandleJsonCommand(packet, endpoint);
                     }
@@ -424,15 +433,22 @@ namespace PCControl.Core
 
         private string HandleJsonCommand(CommandPacket cmd, string endpoint)
         {
-            string type = cmd.type?.ToLowerInvariant() ?? "";
+            string type = (!string.IsNullOrEmpty(cmd.type) ? cmd.type : cmd.action)?.ToLowerInvariant() ?? "";
 
             switch (type)
             {
                 case "mouse_move":
                 case "trackpad-move":
-                    _hardware.MoveMouseRelative(cmd.dx ?? 0, cmd.dy ?? 0);
-                    CommandExecuted?.Invoke(endpoint, $"Move ({cmd.dx}, {cmd.dy})");
+                    int moveDx = (int)Math.Round(cmd.dx ?? 0);
+                    int moveDy = (int)Math.Round(cmd.dy ?? 0);
+                    _hardware.MoveMouseRelative(moveDx, moveDy);
+                    CommandExecuted?.Invoke(endpoint, $"Move ({moveDx}, {moveDy})");
                     break;
+
+                case "config":
+                case "app_config":
+                    CommandExecuted?.Invoke(endpoint, $"Config updated (sensitivity={cmd.sensitivity?.ToString("0.00") ?? "-"})");
+                    return JsonSerializer.Serialize(new { status = "ok", sensitivity = cmd.sensitivity, autoStart = cmd.autoStart });
 
                 case "mouse_setpos":
                     _hardware.SetMousePosition(cmd.x ?? 0, cmd.y ?? 0);
@@ -541,8 +557,43 @@ namespace PCControl.Core
 
                 case "get_apps":
                 case "app_list":
-                    var apps = _hardware.GetActiveWindows();
-                    return JsonSerializer.Serialize(new { status = "ok", apps });
+                    var (apps, icons) = _hardware.GetTaskManagerProcessesWithIcons();
+                    int appCount = 0, bgCount = 0, sysCount = 0;
+                    double totalMemMb = 0, totalCpuPct = 0;
+                    foreach (var p in apps)
+                    {
+                        if (p.category == "app") appCount++;
+                        else if (p.category == "background") bgCount++;
+                        else sysCount++;
+                        totalMemMb += p.memoryUsageMb;
+                        totalCpuPct += p.cpuUsage;
+                    }
+                    return JsonSerializer.Serialize(new
+                    {
+                        status = "ok",
+                        type = "APP_LIST",
+                        apps,
+                        icons,
+                        summary = new
+                        {
+                            totalCount = apps.Count,
+                            appCount,
+                            backgroundCount = bgCount,
+                            systemCount = sysCount,
+                            totalMemoryMb = Math.Round(totalMemMb, 1),
+                            totalCpuPercent = Math.Round(Math.Clamp(totalCpuPct, 0.0, 100.0), 1),
+                            cpuCount = Environment.ProcessorCount
+                        }
+                    });
+
+                case "get_wallpaper":
+                    string? wpBase64 = _hardware.GetWallpaperBase64();
+                    return JsonSerializer.Serialize(new
+                    {
+                        status = wpBase64 != null ? "ok" : "error",
+                        type = "WALLPAPER",
+                        wallpaper = wpBase64 ?? ""
+                    });
 
                 case "close_app":
                     if (cmd.hwnd.HasValue)
@@ -558,27 +609,29 @@ namespace PCControl.Core
                     {
                         try
                         {
-                            var proc = System.Diagnostics.Process.GetProcessById(cmd.pid.Value);
+                            using var proc = System.Diagnostics.Process.GetProcessById(cmd.pid.Value);
+                            string pname = proc.ProcessName;
                             proc.Kill();
-                            CommandExecuted?.Invoke(endpoint, $"Killed PID {cmd.pid.Value}");
+                            CommandExecuted?.Invoke(endpoint, $"Killed PID {cmd.pid.Value} ({pname})");
+                            return JsonSerializer.Serialize(new { status = "ok", action = "kill", pid = cmd.pid.Value, processName = pname });
                         }
                         catch (Exception ex)
                         {
                             CommandExecuted?.Invoke(endpoint, $"Kill error: {ex.Message}");
+                            return JsonSerializer.Serialize(new { status = "error", action = "kill", pid = cmd.pid.Value, message = ex.Message });
                         }
                     }
                     else if (appAct == "focus" && cmd.pid.HasValue)
                     {
-                        try
-                        {
-                            var proc = System.Diagnostics.Process.GetProcessById(cmd.pid.Value);
-                            if (proc.MainWindowHandle != IntPtr.Zero)
-                            {
-                                NativeHardwareController.SetForegroundWindow(proc.MainWindowHandle);
-                                CommandExecuted?.Invoke(endpoint, $"Focused PID {cmd.pid.Value}");
-                            }
-                        }
-                        catch {}
+                        bool focused = _hardware.FocusProcess(cmd.pid.Value);
+                        CommandExecuted?.Invoke(endpoint, focused ? $"Focused PID {cmd.pid.Value}" : $"Focus failed PID {cmd.pid.Value}");
+                        return JsonSerializer.Serialize(new { status = focused ? "ok" : "error", action = "focus", pid = cmd.pid.Value, message = focused ? "focused" : "No visible window found" });
+                    }
+                    else if (appAct == "close" && cmd.pid.HasValue)
+                    {
+                        bool closed = _hardware.CloseProcessWindow(cmd.pid.Value);
+                        CommandExecuted?.Invoke(endpoint, closed ? $"Closed PID {cmd.pid.Value}" : $"Close failed PID {cmd.pid.Value}");
+                        return JsonSerializer.Serialize(new { status = closed ? "ok" : "error", action = "close", pid = cmd.pid.Value, message = closed ? "closed" : "No visible window found" });
                     }
                     break;
 

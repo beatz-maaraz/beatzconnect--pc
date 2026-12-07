@@ -34,10 +34,10 @@
       </div>
     </div>
 
-    <!-- Live IPC Handshake Badge -->
-    <div class="ipc-status-pill" id="ipcStatusPill" title="Connected to background service over local WebSocket bridge">
-      <span class="status-dot" id="statusDot"></span>
-      <span class="status-label" id="ipcStatusLabel">Connected • &lt;1ms</span>
+    <!-- Live Connection Status Badge -->
+    <div class="ipc-status-pill" id="ipcStatusPill" title="Connection status">
+      <span class="status-dot disconnected" id="statusDot"></span>
+      <span class="status-label" id="ipcStatusLabel">Not Connected</span>
     </div>
 
     <!-- Native Windows 11 Caption Controls -->
@@ -57,13 +57,6 @@
         <svg class="icon-res" width="10" height="10" viewBox="0 0 10 10" style="display: none;">
           <rect x="3" y="1" width="6" height="6" stroke="currentColor" stroke-width="1" fill="none" rx="0.8"/>
           <path d="M1 3.5v5a.8.8 0 0 0 .8.8h5" stroke="currentColor" stroke-width="1" fill="none"/>
-        </svg>
-      </button>
-
-      <!-- Tray -->
-      <button class="caption-btn" id="btnHideTray" title="Minimize to System Tray" aria-label="Minimize to System Tray">
-        <svg width="10" height="10" viewBox="0 0 10 10">
-          <path d="M5 1v5.5M2.8 4.2L5 6.5l2.2-2.3M1 8.5h8" stroke="currentColor" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round"/>
         </svg>
       </button>
 
@@ -284,7 +277,7 @@
           </div>
           <div class="relay-pill" id="relayStatusBadge">
             <span class="relay-pulse-dot"></span>
-            <span id="relayStatusText">Relay Ready</span>
+            <span id="relayStatusText">Local AP Active</span>
           </div>
         </div>
 
@@ -293,12 +286,12 @@
           <div class="hero-info-column">
             <div class="hero-tag-row">
               <span class="status-tag" id="heroConnStateTag">SEARCHING FOR PHONE</span>
-              <span class="channel-tag">Wi-Fi (Port 8080) &amp; Cloud Relay</span>
+              <span class="channel-tag">Wi-Fi Access Point (Port 8080)</span>
             </div>
 
             <h2 class="hero-title" id="heroDeviceName">Waiting for Device</h2>
             <p class="hero-desc" id="heroDeviceDesc">
-              Awaiting companion connection. Pair the mobile app on your local Wi-Fi or via the secure cloud relay to enable remote control, audio sync, and instant notifications.
+              Awaiting companion connection. Connect your mobile phone on the local Wi-Fi or hotspot to enable low-latency remote control, audio sync, and instant automation.
             </p>
 
             <!-- Quick Toggles -->
@@ -332,12 +325,15 @@
               <div class="toggle-card" id="pillHotspot">
                 <div class="toggle-icon-wrap">
                   <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                    <path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/>
+                    <path d="M5 12.55a11 11 0 0 1 14.08 0"/>
+                    <path d="M1.42 9a16 16 0 0 1 21.16 0"/>
+                    <path d="M8.53 16.11a6 6 0 0 1 6.95 0"/>
+                    <line x1="12" y1="20" x2="12.01" y2="20" stroke-width="3"/>
                   </svg>
                 </div>
                 <div class="toggle-text-wrap">
-                  <span class="toggle-title">Relay Node</span>
-                  <span class="toggle-state" id="valRelay">backend-n4yg</span>
+                  <span class="toggle-title">Access Point</span>
+                  <span class="toggle-state" id="valRelay">Port 8080</span>
                 </div>
               </div>
             </div>
@@ -464,8 +460,8 @@
             <span class="cell-value text-accent" id="telemetryIpc">&lt; 1 ms (Loopback)</span>
           </div>
           <div class="telemetry-cell">
-            <span class="cell-label">CLOUD RELAY ID</span>
-            <span class="cell-value" id="telemetryRoomId">—</span>
+            <span class="cell-label">SERVICE STATUS</span>
+            <span class="cell-value text-accent" id="telemetryRoomId">Active (Port 8080)</span>
           </div>
         </div>
 
@@ -776,21 +772,12 @@
         <div class="page-header">
           <div>
             <h1 class="page-title">Settings &amp; Preferences</h1>
-            <p class="page-subtitle">Manage startup, tray persistence, and cloud relay networking</p>
+            <p class="page-subtitle">Manage startup, background tray persistence, and companion preferences</p>
           </div>
         </div>
 
         <div class="settings-list-card">
-          <!-- Item 1: Cloud Relay -->
-          <div class="setting-entry">
-            <div class="setting-text">
-              <span class="setting-name">Cloud Relay Endpoint</span>
-              <span class="setting-hint">Worldwide connection relay when away from local Wi-Fi</span>
-            </div>
-            <input type="text" class="fluent-text-input setting-input-box" value="https://backend-n4yg.onrender.com" readonly>
-          </div>
-
-          <!-- Item 2: Startup -->
+          <!-- Item 1: Startup -->
           <div class="setting-entry">
             <div class="setting-text">
               <span class="setting-name">Launch Silently at Windows Startup</span>
@@ -827,10 +814,10 @@
           <div class="setting-entry">
             <div class="setting-text">
               <span class="setting-name">Automated Version Control</span>
-              <span class="setting-hint" id="currentVerLabel">Current Version: v2.0.0 • Automated remote patch verification</span>
+              <span class="setting-hint" id="currentVerLabel">Current Version: v3.0.0 • Automated remote patch verification</span>
             </div>
             <div class="setting-action-group">
-              <span class="badge-accent-ok" id="updateStatusBadge">v2.0.0 (Latest)</span>
+              <span class="badge-accent-ok" id="updateStatusBadge">v3.0.0 (Latest)</span>
               <button class="fluent-btn-standard" id="btnCheckUpdatesNow">
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                   <polyline points="23 4 23 10 17 10"/>

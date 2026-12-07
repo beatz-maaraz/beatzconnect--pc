@@ -44,15 +44,90 @@ namespace PCControl.Core
             [PreserveSig] int GetMute([MarshalAs(UnmanagedType.Bool)] out bool pbMute);
         }
 
+        [Guid("657804FA-D6AD-4496-8A60-352752AF4F89"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IAudioEndpointVolumeCallback
+        {
+            [PreserveSig]
+            int OnNotify(IntPtr pNotifyData);
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct AUDIO_VOLUME_NOTIFICATION_DATA
+        {
+            public Guid guidEventContext;
+            [MarshalAs(UnmanagedType.Bool)]
+            public bool bMuted;
+            public float fMasterVolume;
+            public uint nChannels;
+            public float afChannelVolumes;
+        }
+
+        private class VolumeNotificationCallback : IAudioEndpointVolumeCallback
+        {
+            private readonly Action<int, bool> _onChanged;
+            public VolumeNotificationCallback(Action<int, bool> onChanged) => _onChanged = onChanged;
+
+            public int OnNotify(IntPtr pNotifyData)
+            {
+                if (pNotifyData != IntPtr.Zero)
+                {
+                    var data = Marshal.PtrToStructure<AUDIO_VOLUME_NOTIFICATION_DATA>(pNotifyData);
+                    int percent = (int)Math.Round(data.fMasterVolume * 100f);
+                    _onChanged(percent, data.bMuted);
+                }
+                return 0;
+            }
+        }
+
         private static readonly Guid IID_IAudioEndpointVolume = new("5CDF2C82-841E-4546-9722-0CF74078229A");
 
         #endregion
 
         private readonly NativeHardwareController _hardware;
+        private IAudioEndpointVolume? _notifiedVolume;
+        private VolumeNotificationCallback? _callback;
+        private IntPtr _callbackPtr = IntPtr.Zero;
+
+        public event Action<int, bool>? VolumeChanged;
 
         public AudioEndpointController(NativeHardwareController hardware)
         {
             _hardware = hardware;
+        }
+
+        public void StartVolumeNotifications()
+        {
+            if (_notifiedVolume != null) return;
+            try
+            {
+                _notifiedVolume = GetVolumeControl();
+                if (_notifiedVolume != null)
+                {
+                    _callback = new VolumeNotificationCallback((vol, muted) => VolumeChanged?.Invoke(vol, muted));
+                    _callbackPtr = Marshal.GetComInterfaceForObject<VolumeNotificationCallback, IAudioEndpointVolumeCallback>(_callback);
+                    _notifiedVolume.RegisterControlChangeNotify(_callbackPtr);
+                }
+            }
+            catch { }
+        }
+
+        public void StopVolumeNotifications()
+        {
+            try
+            {
+                if (_notifiedVolume != null && _callbackPtr != IntPtr.Zero)
+                {
+                    _notifiedVolume.UnregisterControlChangeNotify(_callbackPtr);
+                    Marshal.Release(_callbackPtr);
+                }
+            }
+            catch { }
+            finally
+            {
+                _callbackPtr = IntPtr.Zero;
+                _callback = null;
+                _notifiedVolume = null;
+            }
         }
 
         private IAudioEndpointVolume? GetVolumeControl()

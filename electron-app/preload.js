@@ -4,11 +4,18 @@ contextBridge.exposeInMainWorld('pcControlApi', {
   // Query state immediately upon UI load
   getState: () => ipcRenderer.invoke('get-state'),
 
-  // Listen for real-time state broadcasts from .NET service
+  // Listen for real-time state broadcasts from backend service
   onStateUpdate: (callback) => {
     const handler = (event, state) => callback(state);
     ipcRenderer.on('service-state', handler);
     return () => ipcRenderer.removeListener('service-state', handler);
+  },
+
+  // Connection and retry status updates
+  onConnectionStatus: (callback) => {
+    const handler = (event, status) => callback(status);
+    ipcRenderer.on('connection-status', handler);
+    return () => ipcRenderer.removeListener('connection-status', handler);
   },
 
   // Handshake verification event on launch

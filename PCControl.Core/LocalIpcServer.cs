@@ -501,8 +501,9 @@ namespace PCControl.Core
             else
             {
                 frame.Add(127);
+                long len64 = payload.Length;
                 for (int i = 7; i >= 0; i--)
-                    frame.Add((byte)((payload.Length >> (8 * i)) & 0xFF));
+                    frame.Add((byte)((len64 >> (8 * i)) & 0xFF));
             }
 
             frame.AddRange(payload);
