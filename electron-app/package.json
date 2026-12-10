@@ -1,7 +1,7 @@
 {
   "name": "beatzconnect",
   "productName": "BeatzConnect",
-  "version": "3.3.0",
+  "version": "3.3.2",
   "description": "BeatzConnect Windows PC Companion & Low-Latency Automation Suite",
   "main": "main.js",
   "author": "BeatzConnect Technologies",
@@ -30,7 +30,7 @@
     "nsis": {
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
-      "perMachine": false,
+      "perMachine": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
       "shortcutName": "BeatzConnect",

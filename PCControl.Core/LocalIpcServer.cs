@@ -19,8 +19,12 @@ namespace PCControl.Core
         public bool IsConnected { get; set; } = false;
         public string DeviceName { get; set; } = "Disconnected";
         public string Model { get; set; } = "Awaiting Pairing";
-        public int BatteryPercentage { get; set; } = 100;
+        public int BatteryPercentage { get; set; } = 0;
         public bool IsCharging { get; set; } = false;
+        public string PhoneWallpaper { get; set; } = "";
+        public int PcBatteryPercentage { get; set; } = 100;
+        public bool PcIsCharging { get; set; } = false;
+        public string PcPowerStatus { get; set; } = "AC Power";
         public string ClientEndpoint { get; set; } = "";
         public int ConnectedClientsCount { get; set; } = 0;
         public int MasterVolume { get; set; } = 50;
@@ -38,18 +42,23 @@ namespace PCControl.Core
         public string CurrentTrack { get; set; } = "Beatz Ambient Stream";
         public string CurrentArtist { get; set; } = "Phone Audio Bridge";
         public bool IsPlaying { get; set; } = true;
-        public string Version { get; set; } = "3.1.0";
+        public string Version { get; set; } = "3.3.2";
         public string Timestamp { get; set; } = DateTime.UtcNow.ToString("O");
     }
 
     public class LocalIpcCommand
     {
         public string? type { get; set; }
+        public string? action { get; set; }
         public int? volume { get; set; }
+        public int? level { get; set; }
+        public bool? doNotDisturb { get; set; }
+        public bool? dnd { get; set; }
         public string? deviceName { get; set; }
         public int? batteryPercentage { get; set; }
         public bool? isCharging { get; set; }
         public bool? isConnected { get; set; }
+        public string? phoneWallpaper { get; set; }
     }
 
     public class LocalIpcServer
@@ -72,6 +81,7 @@ namespace PCControl.Core
         private Timer? _heartbeatTimer;
 
         public bool IsRunning { get; private set; }
+        public event Action<bool>? DndChanged;
 
         public LocalIpcServer(int port, NativeHardwareController hardware, AudioEndpointController audio, WebSocketAccessPointServer apServer)
         {
@@ -115,7 +125,7 @@ namespace PCControl.Core
                     {
                         BroadcastState();
                     }
-                }, null, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(3));
+                }, null, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(5));
             }
             catch (Exception ex)
             {
@@ -151,12 +161,8 @@ namespace PCControl.Core
             }
             catch { }
 
-            int winCount = 0;
-            try
-            {
-                winCount = _hardware.GetActiveWindows().Count;
-            }
-            catch { }
+            var pwr = _hardware.GetPcPowerStatus();
+            bool curDnd = _dnd || dev.DoNotDisturb || _hardware.GetDoNotDisturb();
 
             return new CompanionState
             {
@@ -166,24 +172,28 @@ namespace PCControl.Core
                 Model = dev.Model,
                 BatteryPercentage = dev.BatteryPercentage,
                 IsCharging = dev.IsCharging,
+                PhoneWallpaper = dev.PhoneWallpaper,
+                PcBatteryPercentage = pwr.batteryPercentage,
+                PcIsCharging = pwr.isCharging,
+                PcPowerStatus = pwr.powerStatus,
                 ClientEndpoint = dev.Endpoint,
                 ConnectedClientsCount = _apServer.ConnectedClientsCount,
                 MasterVolume = vol,
                 IsMuted = mute,
                 MachineName = Environment.MachineName,
                 UserName = Environment.UserName,
-                ActiveWindowsCount = winCount,
+                ActiveWindowsCount = 0,
                 RelayConnected = _relayConnected,
                 RelayRoomId = _relayRoomId,
                 RelayUrl = "https://backend-n4yg.onrender.com",
-                WifiSignal = 4,
-                CellularSignal = 4,
-                BluetoothEnabled = _bluetooth,
-                DoNotDisturb = _dnd,
+                WifiSignal = dev.WifiSignal,
+                CellularSignal = dev.CellularSignal,
+                BluetoothEnabled = dev.IsConnected ? dev.BluetoothEnabled : _bluetooth,
+                DoNotDisturb = curDnd,
                 CurrentTrack = _track,
                 CurrentArtist = _artist,
                 IsPlaying = _isPlaying,
-                Version = "3.1.0",
+                Version = "3.3.2",
                 Timestamp = DateTime.UtcNow.ToString("O")
             };
         }
@@ -430,12 +440,17 @@ namespace PCControl.Core
                         return JsonSerializer.Serialize(new { status = "ok" });
 
                     case "toggle_dnd":
-                        _dnd = !_dnd;
+                    case "set_dnd":
+                        _dnd = cmd.doNotDisturb ?? cmd.dnd ?? !(_dnd || _hardware.GetDoNotDisturb());
+                        _hardware.SetDoNotDisturb(_dnd);
+                        _apServer.CurrentDevice.DoNotDisturb = _dnd;
+                        DndChanged?.Invoke(_dnd);
                         BroadcastState();
                         return JsonSerializer.Serialize(new { status = "ok", dnd = _dnd });
 
                     case "toggle_bluetooth":
-                        _bluetooth = !_bluetooth;
+                        _bluetooth = !_apServer.CurrentDevice.BluetoothEnabled;
+                        _apServer.CurrentDevice.BluetoothEnabled = _bluetooth;
                         BroadcastState();
                         return JsonSerializer.Serialize(new { status = "ok", bluetooth = _bluetooth });
 

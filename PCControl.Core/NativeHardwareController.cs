@@ -241,6 +241,20 @@ namespace PCControl.Core
         [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern bool SystemParametersInfo(uint uiAction, uint uiParam, System.Text.StringBuilder pvParam, uint fWinIni);
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct SYSTEM_POWER_STATUS
+        {
+            public byte ACLineStatus;
+            public byte BatteryFlag;
+            public byte BatteryLifePercent;
+            public byte SystemStatusFlag;
+            public int BatteryLifeTime;
+            public int BatteryFullLifeTime;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetSystemPowerStatus(out SYSTEM_POWER_STATUS lpSystemPowerStatus);
+
         private const uint SPI_GETDESKWALLPAPER = 0x0073;
 
         private static readonly IntPtr DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (IntPtr)(-4);
@@ -614,24 +628,116 @@ namespace PCControl.Core
 
         public void RestartComputer()
         {
-            Process.Start(new ProcessStartInfo
+            try
             {
-                FileName = "shutdown",
-                Arguments = "/r /t 0",
-                CreateNoWindow = true,
-                UseShellExecute = false
-            });
+                using var p = Process.Start(new ProcessStartInfo
+                {
+                    FileName = "shutdown",
+                    Arguments = "/r /t 0",
+                    CreateNoWindow = true,
+                    WindowStyle = ProcessWindowStyle.Hidden,
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                });
+            }
+            catch { }
         }
 
         public void ShutdownComputer()
         {
-            Process.Start(new ProcessStartInfo
+            try
             {
-                FileName = "shutdown",
-                Arguments = "/s /t 0",
-                CreateNoWindow = true,
-                UseShellExecute = false
-            });
+                using var p = Process.Start(new ProcessStartInfo
+                {
+                    FileName = "shutdown",
+                    Arguments = "/s /t 0",
+                    CreateNoWindow = true,
+                    WindowStyle = ProcessWindowStyle.Hidden,
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                });
+            }
+            catch { }
+        }
+
+        public record PcPowerStatus(
+            bool hasBattery,
+            int batteryPercentage,
+            bool isCharging,
+            bool acOnline,
+            string powerStatus,
+            string powerState,
+            int batteryLifeRemainingSeconds
+        );
+
+        public PcPowerStatus GetPcPowerStatus(string currentPowerState = "ON")
+        {
+            try
+            {
+                if (GetSystemPowerStatus(out var sps))
+                {
+                    bool noBattery = (sps.BatteryFlag & 128) != 0;
+                    bool hasBattery = !noBattery && sps.BatteryLifePercent <= 100;
+                    int pct = sps.BatteryLifePercent <= 100 ? sps.BatteryLifePercent : 100;
+                    bool acOnline = sps.ACLineStatus == 1;
+                    bool isCharging = (sps.BatteryFlag & 8) != 0;
+
+                    string statusText;
+                    if (!hasBattery)
+                        statusText = acOnline ? "AC Power (Desktop)" : "Power Unknown";
+                    else if (isCharging)
+                        statusText = "Plugged In (Charging)";
+                    else if (acOnline)
+                        statusText = "Plugged In";
+                    else
+                        statusText = "On Battery";
+
+                    return new PcPowerStatus(
+                        hasBattery,
+                        pct,
+                        isCharging,
+                        acOnline,
+                        statusText,
+                        currentPowerState,
+                        sps.BatteryLifeTime
+                    );
+                }
+            }
+            catch { }
+
+            return new PcPowerStatus(false, 100, false, true, "AC Power", currentPowerState, -1);
+        }
+
+        public bool GetDoNotDisturb()
+        {
+            try
+            {
+                using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
+                    @"SOFTWARE\Microsoft\Windows\CurrentVersion\Notifications\Settings", false);
+                if (key?.GetValue("NOC_GLOBAL_SETTING_TOASTS_ENABLED") is int val)
+                {
+                    return val == 0;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        public bool SetDoNotDisturb(bool enabled)
+        {
+            try
+            {
+                using var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(
+                    @"SOFTWARE\Microsoft\Windows\CurrentVersion\Notifications\Settings");
+                key?.SetValue("NOC_GLOBAL_SETTING_TOASTS_ENABLED", enabled ? 0 : 1, Microsoft.Win32.RegistryValueKind.DWord);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         #endregion
@@ -829,7 +935,7 @@ namespace PCControl.Core
                     }
 
                     string? iconB64 = null;
-                    if (!icons.TryGetValue(procName, out iconB64))
+                    if (category != "system" && !icons.TryGetValue(procName, out iconB64))
                     {
                         if (!string.IsNullOrWhiteSpace(exePath))
                         {

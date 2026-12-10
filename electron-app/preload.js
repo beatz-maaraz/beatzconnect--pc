@@ -49,6 +49,10 @@ contextBridge.exposeInMainWorld('pcControlApi', {
   // Send control commands (volume, power, simulation, etc.)
   sendCommand: (cmd) => ipcRenderer.invoke('send-command', cmd),
 
+  // Settings persistence
+  getSettings: () => ipcRenderer.invoke('get-settings'),
+  updateSettings: (settings) => ipcRenderer.invoke('update-settings', settings),
+
   // Standard Frameless Window Controls
   minimize: () => ipcRenderer.send('window-minimize'),
   maximize: () => ipcRenderer.send('window-maximize'),

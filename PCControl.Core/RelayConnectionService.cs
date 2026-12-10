@@ -121,6 +121,29 @@ namespace PCControl.Core
         {
             StopAppsPushLoop();
             StopTelemetryHooks();
+            if (_socket?.Connected == true)
+            {
+                try
+                {
+                    var pwr = _hardware.GetPcPowerStatus("OFF");
+                    _socket.EmitAsync("pc-state", new
+                    {
+                        pcId = _pcId,
+                        pcName = Environment.MachineName,
+                        pcState = "OFFLINE",
+                        powerState = "OFF",
+                        isPowerOn = false,
+                        hasBattery = pwr.hasBattery,
+                        batteryPercentage = pwr.batteryPercentage,
+                        isCharging = pwr.isCharging,
+                        acOnline = pwr.acOnline,
+                        powerStatus = pwr.powerStatus,
+                        status = "offline",
+                        timestamp = DateTime.UtcNow.ToString("O")
+                    }).GetAwaiter().GetResult();
+                }
+                catch { }
+            }
             _cts.Cancel();
             try { _socket?.DisconnectAsync().GetAwaiter().GetResult(); } catch { }
             IsConnected = false;
@@ -160,19 +183,31 @@ namespace PCControl.Core
             {
                 // EIO=4 is default for SocketIOClient 3.x
                 Transport            = TransportProtocol.WebSocket,
+                AutoUpgrade          = true,
                 ReconnectionAttempts = 0,                          // we manage retries
-                ConnectionTimeout    = TimeSpan.FromSeconds(25),
+                ConnectionTimeout    = TimeSpan.FromSeconds(30),
                 ExtraHeaders         = new Dictionary<string, string>
                 {
                     { "X-Client-Type", "pc" },
-                    { "X-Client-Version", "2.0" }
+                    { "X-Client-Version", "3.3.2" }
                 }
             });
 
             // ── Wire events ──────────────────────────────────────────────
+            var connectTcs   = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var disconnTcs   = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var cancelledTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var reg = ct.Register(() => cancelledTcs.TrySetCanceled());
+
             _socket.OnConnected   += OnConnected;
+            _socket.OnConnected   += (_, __) => connectTcs.TrySetResult(true);
             _socket.OnDisconnected += OnDisconnected;
-            _socket.OnError       += (_, err) => Notify($"Socket error: {err}");
+            _socket.OnDisconnected += (_, __) => disconnTcs.TrySetResult(true);
+            _socket.OnError       += (_, err) =>
+            {
+                Notify($"Socket error: {err}");
+                if (!_socket.Connected) connectTcs.TrySetResult(false);
+            };
 
             // Server → PC events (Unified Command Handler)
             _socket.On("registered",     OnRegistered);
@@ -183,32 +218,36 @@ namespace PCControl.Core
             _socket.On("mouse-click",    resp => HandleUnifiedCommand(resp, "MOUSE_CLICK"));
             _socket.On("mouse-scroll",   resp => HandleUnifiedCommand(resp, "SCROLL"));
             _socket.On("volume-change",  resp => HandleUnifiedCommand(resp, "VOLUME_CHANGE"));
-            _socket.On("mobile_joined",  OnMobileJoined);
-            _socket.On("mobile_left",    OnMobileLeft);
-            _socket.On("device_info",    resp => OnTelemetryReceived(resp));
-            _socket.On("device-info",    resp => OnTelemetryReceived(resp));
-            _socket.On("battery",        resp => OnTelemetryReceived(resp));
-            _socket.On("telemetry",      resp => OnTelemetryReceived(resp));
-            _socket.On("ping",           OnPing);
+            _socket.On("mobile_joined",   OnMobileJoined);
+            _socket.On("mobile-joined",   OnMobileJoined);
+            _socket.On("mobile_left",     OnMobileLeft);
+            _socket.On("mobile-left",     OnMobileLeft);
+            _socket.On("device_info",     resp => OnTelemetryReceived(resp, "device_info"));
+            _socket.On("device-info",     resp => OnTelemetryReceived(resp, "device_info"));
+            _socket.On("battery",         resp => OnTelemetryReceived(resp, "battery"));
+            _socket.On("telemetry",       resp => OnTelemetryReceived(resp, "telemetry"));
+            _socket.On("phone_wallpaper", resp => OnTelemetryReceived(resp, "phone_wallpaper"));
+            _socket.On("phone-wallpaper", resp => OnTelemetryReceived(resp, "phone_wallpaper"));
+            _socket.On("wallpaper",       resp => OnTelemetryReceived(resp, "phone_wallpaper"));
+            _socket.On("ping",            OnPing);
 
             // ── Connect ──────────────────────────────────────────────────
-            var connectTcs  = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            var cancelledTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            using var reg = ct.Register(() => cancelledTcs.TrySetCanceled());
-
-            // OnConnected fires on the socket thread, so also resolve via event
-            _socket.OnConnected += (_, __) => connectTcs.TrySetResult(true);
-
             var connectTask = _socket.ConnectAsync();
-            var winner = await Task.WhenAny(connectTask, connectTcs.Task, cancelledTcs.Task);
+            var timeoutTask = Task.Delay(TimeSpan.FromSeconds(35), ct);
+            var winner = await Task.WhenAny(connectTask, connectTcs.Task, timeoutTask, cancelledTcs.Task);
 
-            if (winner == cancelledTcs.Task) return;
-            await connectTask; // surface any exception
+            if (winner == cancelledTcs.Task || ct.IsCancellationRequested) return;
+            if (winner == timeoutTask) throw new TimeoutException("Relay connection timed out.");
+            if (connectTask.IsCompleted) await connectTask; // surface any exception
+
+            if (!_socket.Connected)
+            {
+                var graceWinner = await Task.WhenAny(connectTcs.Task, Task.Delay(TimeSpan.FromSeconds(5), ct));
+                if (graceWinner != connectTcs.Task || !connectTcs.Task.Result || !_socket.Connected)
+                    throw new InvalidOperationException("Relay socket failed to establish connection.");
+            }
 
             // ── Hold until disconnect or cancellation ─────────────────────
-            var disconnTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            _socket.OnDisconnected += (_, __) => disconnTcs.TrySetResult(true);
-
             await Task.WhenAny(disconnTcs.Task, cancelledTcs.Task);
         }
 
@@ -226,7 +265,7 @@ namespace PCControl.Core
                 {
                     pcId      = _pcId,
                     pcName    = Environment.MachineName,
-                    version   = "2.0",
+                    version   = "3.3.2",
                     roomId    = string.IsNullOrEmpty(RoomId) ? null : RoomId,
                     secretKey = string.IsNullOrEmpty(_secretKey) ? null : _secretKey
                 });
@@ -280,6 +319,9 @@ namespace PCControl.Core
                 });
             }
 
+            // Push initial PC power/battery/DND state immediately on registration
+            SendPcStateToRelay();
+
             // Extract & cache wallpaper once on startup/connect and emit via pc-state
             _ = Task.Run(() =>
             {
@@ -317,6 +359,39 @@ namespace PCControl.Core
                 _commandProcessor.CurrentDevice.Endpoint = $"Relay ({mobId})";
                 _commandProcessor.CurrentDevice.LastSeen = DateTime.UtcNow;
 
+                if (payload.TryGetProperty("batteryPercentage", out var bp) && bp.TryGetInt32(out int bpVal))
+                    _commandProcessor.CurrentDevice.BatteryPercentage = Math.Clamp(bpVal, 0, 100);
+                else if (payload.TryGetProperty("battery", out var b) && b.TryGetInt32(out int bVal))
+                    _commandProcessor.CurrentDevice.BatteryPercentage = Math.Clamp(bVal, 0, 100);
+
+                if (payload.TryGetProperty("isCharging", out var chg) && (chg.ValueKind == JsonValueKind.True || chg.ValueKind == JsonValueKind.False))
+                    _commandProcessor.CurrentDevice.IsCharging = chg.GetBoolean();
+
+                if (payload.TryGetProperty("wifiSignal", out var ws) && ws.TryGetInt32(out int wsVal))
+                    _commandProcessor.CurrentDevice.WifiSignal = WebSocketAccessPointServer.NormalizeSignalBars(wsVal);
+
+                if (payload.TryGetProperty("cellularSignal", out var cs) && cs.TryGetInt32(out int csVal))
+                    _commandProcessor.CurrentDevice.CellularSignal = WebSocketAccessPointServer.NormalizeSignalBars(csVal);
+                else if (payload.TryGetProperty("signalStrength", out var ss) && ss.TryGetInt32(out int ssVal))
+                    _commandProcessor.CurrentDevice.CellularSignal = WebSocketAccessPointServer.NormalizeSignalBars(ssVal);
+
+                if (payload.TryGetProperty("bluetoothEnabled", out var bt) && (bt.ValueKind == JsonValueKind.True || bt.ValueKind == JsonValueKind.False))
+                    _commandProcessor.CurrentDevice.BluetoothEnabled = bt.GetBoolean();
+                else if (payload.TryGetProperty("bluetooth", out var bt2) && (bt2.ValueKind == JsonValueKind.True || bt2.ValueKind == JsonValueKind.False))
+                    _commandProcessor.CurrentDevice.BluetoothEnabled = bt2.GetBoolean();
+
+                if (payload.TryGetProperty("doNotDisturb", out var dnd) && (dnd.ValueKind == JsonValueKind.True || dnd.ValueKind == JsonValueKind.False))
+                    _commandProcessor.CurrentDevice.DoNotDisturb = dnd.GetBoolean();
+                else if (payload.TryGetProperty("dnd", out var dnd2) && (dnd2.ValueKind == JsonValueKind.True || dnd2.ValueKind == JsonValueKind.False))
+                    _commandProcessor.CurrentDevice.DoNotDisturb = dnd2.GetBoolean();
+
+                if (payload.TryGetProperty("phoneWallpaper", out var pwp) && pwp.ValueKind == JsonValueKind.String)
+                    _commandProcessor.CurrentDevice.PhoneWallpaper = pwp.GetString() ?? "";
+                else if (payload.TryGetProperty("wallpaper", out var wp) && wp.ValueKind == JsonValueKind.String)
+                    _commandProcessor.CurrentDevice.PhoneWallpaper = wp.GetString() ?? "";
+                else if (payload.TryGetProperty("wallpaperBase64", out var wp64) && wp64.ValueKind == JsonValueKind.String)
+                    _commandProcessor.CurrentDevice.PhoneWallpaper = wp64.GetString() ?? "";
+
                 _commandProcessor.TriggerDeviceStateChanged();
                 Notify($"Mobile joined via Relay: {devName} ({mobId})");
 
@@ -337,6 +412,9 @@ namespace PCControl.Core
                 ClearSentIcons();
                 _commandProcessor.CurrentDevice.IsConnected = false;
                 _commandProcessor.CurrentDevice.DeviceName = "Disconnected";
+                _commandProcessor.CurrentDevice.BatteryPercentage = 0;
+                _commandProcessor.CurrentDevice.IsCharging = false;
+                _commandProcessor.CurrentDevice.PhoneWallpaper = "";
                 _commandProcessor.CurrentDevice.Endpoint = "";
                 _commandProcessor.TriggerDeviceStateChanged();
                 Notify("Mobile disconnected from Relay.");
@@ -344,14 +422,49 @@ namespace PCControl.Core
             catch { }
         }
 
-        private void OnTelemetryReceived(SocketIOResponse resp)
+        private void OnTelemetryReceived(SocketIOResponse resp, string defaultType = "device_info")
         {
             try
             {
                 var payload = resp.GetValue<JsonElement>(0);
                 string rawJson = payload.GetRawText();
+
+                // Ensure "type" is present so ExecuteCommandPayload routes it even if Socket.IO stripped the event name
+                if (payload.ValueKind == JsonValueKind.Object &&
+                    !payload.TryGetProperty("type", out _) &&
+                    !payload.TryGetProperty("action", out _))
+                {
+                    var dict = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(rawJson);
+                    if (dict != null)
+                    {
+                        dict["type"] = JsonSerializer.SerializeToElement(defaultType);
+                        rawJson = JsonSerializer.Serialize(dict);
+                    }
+                }
+
                 PacketCount++;
                 PacketReceived?.Invoke();
+
+                // Ensure device is marked connected whenever any command arrives from mobile via relay
+                if (!_commandProcessor.CurrentDevice.IsConnected)
+                {
+                    _pairedMobileActive = true;
+                    _commandProcessor.CurrentDevice.IsConnected = true;
+                    if (string.IsNullOrEmpty(_commandProcessor.CurrentDevice.DeviceName) ||
+                        _commandProcessor.CurrentDevice.DeviceName == "No Mobile Device" ||
+                        _commandProcessor.CurrentDevice.DeviceName == "Disconnected")
+                    {
+                        _commandProcessor.CurrentDevice.DeviceName = "Mobile Device";
+                    }
+                    _commandProcessor.CurrentDevice.Model = "Connected via Cloud Relay";
+                    _commandProcessor.CurrentDevice.Endpoint = "Relay";
+                    _commandProcessor.CurrentDevice.LastSeen = DateTime.UtcNow;
+                    _commandProcessor.TriggerDeviceStateChanged();
+                }
+                else
+                {
+                    _commandProcessor.CurrentDevice.LastSeen = DateTime.UtcNow;
+                }
                 _commandProcessor.ExecuteCommandPayload(rawJson, "relay");
             }
             catch (Exception ex)
@@ -378,19 +491,29 @@ namespace PCControl.Core
                     mediaTitle = _lastMediaTitle;
                     isPlaying = _lastIsPlaying;
                 }
+                var pwr = _hardware.GetPcPowerStatus(pcState == "LOCKED" ? "LOCKED" : "ON");
                 _ = _socket.EmitAsync("pc-state", new
                 {
-                    pcId        = _pcId,
-                    pcName      = Environment.MachineName,
-                    pcState     = pcState,
-                    volume      = vol,
-                    muted       = muted,
-                    isMuted     = muted,
-                    mediaTitle  = mediaTitle,
-                    isPlaying   = isPlaying,
-                    resolution  = $"{resW}x{resH}",
-                    status      = "online",
-                    timestamp   = DateTime.UtcNow.ToString("O")
+                    pcId              = _pcId,
+                    pcName            = Environment.MachineName,
+                    pcState           = pcState,
+                    powerState        = pwr.powerState,
+                    isPowerOn         = true,
+                    hasBattery        = pwr.hasBattery,
+                    batteryPercentage = pwr.batteryPercentage,
+                    isCharging        = pwr.isCharging,
+                    acOnline          = pwr.acOnline,
+                    powerStatus       = pwr.powerStatus,
+                    batteryLifeRemainingSeconds = pwr.batteryLifeRemainingSeconds,
+                    doNotDisturb      = _commandProcessor.CurrentDevice.DoNotDisturb || _hardware.GetDoNotDisturb(),
+                    volume            = vol,
+                    muted             = muted,
+                    isMuted           = muted,
+                    mediaTitle        = mediaTitle,
+                    isPlaying         = isPlaying,
+                    resolution        = $"{resW}x{resH}",
+                    status            = "online",
+                    timestamp         = DateTime.UtcNow.ToString("O")
                 });
             }
             catch { }
@@ -422,6 +545,27 @@ namespace PCControl.Core
 
                 PacketCount++;
                 PacketReceived?.Invoke();
+
+                // Ensure device is marked connected whenever any command arrives from mobile via relay
+                if (!_commandProcessor.CurrentDevice.IsConnected)
+                {
+                    _pairedMobileActive = true;
+                    _commandProcessor.CurrentDevice.IsConnected = true;
+                    if (string.IsNullOrEmpty(_commandProcessor.CurrentDevice.DeviceName) ||
+                        _commandProcessor.CurrentDevice.DeviceName == "No Mobile Device" ||
+                        _commandProcessor.CurrentDevice.DeviceName == "Disconnected")
+                    {
+                        _commandProcessor.CurrentDevice.DeviceName = "Mobile Device";
+                    }
+                    _commandProcessor.CurrentDevice.Model = "Connected via Cloud Relay";
+                    _commandProcessor.CurrentDevice.Endpoint = "Relay";
+                    _commandProcessor.CurrentDevice.LastSeen = DateTime.UtcNow;
+                    _commandProcessor.TriggerDeviceStateChanged();
+                }
+                else
+                {
+                    _commandProcessor.CurrentDevice.LastSeen = DateTime.UtcNow;
+                }
 
                 switch (cmdType)
                 {
@@ -498,6 +642,101 @@ namespace PCControl.Core
                         break;
                     }
 
+                    case "GET_PC_BATTERY":
+                    case "PC_BATTERY":
+                    case "GET_BATTERY":
+                    case "BATTERY_STATUS":
+                    case "LAPTOP_BATTERY":
+                    case "GET_LAPTOP_BATTERY":
+                    case "GET_POWER_STATUS":
+                    case "PC_POWER_STATUS":
+                    case "POWER_STATUS":
+                    case "GET_POWER_DETAILS":
+                    case "PC_POWER_DETAILS":
+                    case "GET_PC_STATUS":
+                    case "PC_STATUS":
+                    case "LAPTOP_STATUS":
+                    case "GET_SYSTEM_STATUS":
+                    {
+                        var pwr = _hardware.GetPcPowerStatus(_lastPcState == "LOCKED" ? "LOCKED" : "ON");
+                        var resultObj = new
+                        {
+                            status = "ok",
+                            type = "PC_POWER_STATUS",
+                            pcId = _pcId,
+                            pcName = Environment.MachineName,
+                            isPowerOn = true,
+                            hasBattery = pwr.hasBattery,
+                            batteryPercentage = pwr.batteryPercentage,
+                            isCharging = pwr.isCharging,
+                            acOnline = pwr.acOnline,
+                            powerStatus = pwr.powerStatus,
+                            powerState = pwr.powerState,
+                            batteryLifeRemainingSeconds = pwr.batteryLifeRemainingSeconds,
+                            pcState = _lastPcState,
+                            doNotDisturb = _commandProcessor.CurrentDevice.DoNotDisturb || _hardware.GetDoNotDisturb(),
+                            timestamp = DateTime.UtcNow.ToString("O")
+                        };
+                        EmitCommandResult(requestId, resultObj);
+                        SendPcStateToRelay();
+                        break;
+                    }
+
+                    case "SHUTDOWN":
+                    case "POWER_OFF":
+                    case "RESTART":
+                    case "REBOOT":
+                    case "SLEEP":
+                    case "SYSTEM_POWER":
+                    case "POWER":
+                    {
+                        string powerAction = cmdType;
+                        if (cmdType == "SYSTEM_POWER" || cmdType == "POWER")
+                        {
+                            powerAction = payload.TryGetProperty("action", out var pa)
+                                ? (pa.GetString() ?? "").Trim().ToUpperInvariant()
+                                : "";
+                        }
+
+                        string powerStateLabel = powerAction switch
+                        {
+                            "SHUTDOWN" or "POWER_OFF" => "SHUTTING_DOWN",
+                            "RESTART" or "REBOOT" => "RESTARTING",
+                            "SLEEP" => "SLEEPING",
+                            "LOCK" or "LOCK_PC" => "LOCKED",
+                            _ => "OFF"
+                        };
+
+                        if (_socket?.Connected == true)
+                        {
+                            var pwr = _hardware.GetPcPowerStatus(powerStateLabel);
+                            _ = _socket.EmitAsync("pc-state", new
+                            {
+                                pcId = _pcId,
+                                pcName = Environment.MachineName,
+                                pcState = powerStateLabel,
+                                powerState = powerStateLabel,
+                                hasBattery = pwr.hasBattery,
+                                batteryPercentage = pwr.batteryPercentage,
+                                isCharging = pwr.isCharging,
+                                acOnline = pwr.acOnline,
+                                powerStatus = pwr.powerStatus,
+                                status = powerStateLabel == "LOCKED" ? "online" : "offline",
+                                timestamp = DateTime.UtcNow.ToString("O")
+                            });
+                        }
+
+                        EmitCommandResult(requestId, new { status = "ok", type = cmdType, action = powerAction, powerState = powerStateLabel });
+
+                        if (powerAction == "SHUTDOWN" || powerAction == "POWER_OFF") _hardware.ShutdownComputer();
+                        else if (powerAction == "RESTART" || powerAction == "REBOOT") _hardware.RestartComputer();
+                        else if (powerAction == "SLEEP") _hardware.SleepComputer();
+                        else if (powerAction == "LOCK" || powerAction == "LOCK_PC") _hardware.LockScreen();
+
+                        CommandExecuted?.Invoke("relay", $"Power: {powerAction}");
+                        break;
+                    }
+
                     case "GET_WALLPAPER":
                     {
                         _cachedWallpaperBase64 = _hardware.GetWallpaperBase64() ?? _cachedWallpaperBase64;
@@ -543,6 +782,10 @@ namespace PCControl.Core
                     {
                         string rawJson = payload.GetRawText();
                         string result = _commandProcessor.ExecuteCommandPayload(rawJson, "relay");
+                        if (cmdType is "TOGGLE_DND" or "SET_DND" or "DND" or "TOGGLE_MUTE" or "MUTE")
+                        {
+                            SendPcStateToRelay();
+                        }
                         object? parsedResult = string.IsNullOrWhiteSpace(result)
                             ? new { status = "ok", type = cmdType }
                             : JsonSerializer.Deserialize<object>(result);
@@ -652,8 +895,12 @@ namespace PCControl.Core
                 {
                     try
                     {
-                        await Task.Delay(1500, ct);
-                        if (!_appsSubscribed || _socket?.Connected != true) continue;
+                        await Task.Delay(3000, ct);
+                        if (!_pairedMobileActive || _socket?.Connected != true)
+                        {
+                            _appsSubscribed = false;
+                            break;
+                        }
                         var payload = BuildDeltaAppListPayload();
                         EmitCommandResult(null, payload);
                     }
@@ -716,6 +963,7 @@ namespace PCControl.Core
             _lastMuted  = _audio.GetMute();
 
             SystemEvents.SessionSwitch += OnSessionSwitch;
+            SystemEvents.PowerModeChanged += OnPowerModeChanged;
             _audio.VolumeChanged       += OnAudioVolumeChanged;
             _audio.StartVolumeNotifications();
 
@@ -727,9 +975,39 @@ namespace PCControl.Core
         private void StopTelemetryHooks()
         {
             try { SystemEvents.SessionSwitch -= OnSessionSwitch; } catch { }
+            try { SystemEvents.PowerModeChanged -= OnPowerModeChanged; } catch { }
             try { _audio.VolumeChanged -= OnAudioVolumeChanged; } catch { }
             _audio.StopVolumeNotifications();
             try { _mediaPollCts?.Cancel(); } catch { }
+        }
+
+        private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
+        {
+            if (e.Mode == PowerModes.Suspend)
+            {
+                if (_socket?.Connected == true)
+                {
+                    var pwr = _hardware.GetPcPowerStatus("SLEEPING");
+                    _ = _socket.EmitAsync("pc-state", new
+                    {
+                        pcId = _pcId,
+                        pcName = Environment.MachineName,
+                        pcState = "SLEEPING",
+                        powerState = "SLEEPING",
+                        hasBattery = pwr.hasBattery,
+                        batteryPercentage = pwr.batteryPercentage,
+                        isCharging = pwr.isCharging,
+                        acOnline = pwr.acOnline,
+                        powerStatus = pwr.powerStatus,
+                        status = "offline",
+                        timestamp = DateTime.UtcNow.ToString("O")
+                    });
+                }
+            }
+            else if (e.Mode == PowerModes.Resume || e.Mode == PowerModes.StatusChange)
+            {
+                SendPcStateToRelay();
+            }
         }
 
         private void OnSessionSwitch(object sender, SessionSwitchEventArgs e)
@@ -771,7 +1049,7 @@ namespace PCControl.Core
                     }
                     catch { }
 
-                    await Task.Delay(1500, ct);
+                    await Task.Delay(3000, ct);
                 }
             }
             catch { }

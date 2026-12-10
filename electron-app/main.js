@@ -102,6 +102,7 @@ let wsClient = null;
 let backendProcess = null;
 let spawnedByElectron = false;
 let isQuitting = false;
+let hasShownTrayBalloon = false;
 let reconnectTimer = null;
 let currentBackoffMs = 1000;
 const MIN_BACKOFF_MS = 1000;
@@ -114,6 +115,10 @@ let latestState = {
   model: 'Awaiting Pairing',
   batteryPercentage: 0,
   isCharging: false,
+  phoneWallpaper: '',
+  pcBatteryPercentage: 100,
+  pcIsCharging: false,
+  pcPowerStatus: 'AC Power',
   clientEndpoint: '',
   connectedClientsCount: 0,
   masterVolume: 50,
@@ -131,17 +136,45 @@ let latestState = {
   currentTrack: 'No Media Playing',
   currentArtist: 'Beatz Companion',
   isPlaying: false,
-  version: '3.3.0',
+  version: app.getVersion() || '3.3.2',
   handshakeVerified: false,
   handshakeLatencyMs: 0,
   timestamp: new Date().toISOString()
 };
 
 // Version Control & Update State
-const CURRENT_VERSION = '3.3.0';
+const CURRENT_VERSION = app.getVersion() || '3.3.2';
 const UPDATE_MANIFEST_URL = 'https://backend-n4yg.onrender.com/api/release-manifest.json';
 let downloadedUpdatePath = null;
 let pendingUpdateInfo = null;
+
+// Persisted User Settings
+const SETTINGS_FILE = path.join(APPDATA_DIR, 'settings.json');
+let appSettings = {
+  autoStart: true,
+  closeToTray: true
+};
+
+function loadSettings() {
+  try {
+    if (fs.existsSync(SETTINGS_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8'));
+      if (typeof parsed.autoStart === 'boolean') appSettings.autoStart = parsed.autoStart;
+      if (typeof parsed.closeToTray === 'boolean') appSettings.closeToTray = parsed.closeToTray;
+    }
+  } catch (err) {
+    logger.warn('[Settings] Failed to load settings:', err.message);
+  }
+}
+
+function saveSettings() {
+  try {
+    ensureLogDir();
+    fs.writeFileSync(SETTINGS_FILE, JSON.stringify(appSettings, null, 2), 'utf8');
+  } catch (err) {
+    logger.warn('[Settings] Failed to save settings:', err.message);
+  }
+}
 
 // ─────────────────────────────────────────────────────────────
 // 4. BACKEND PATH RESOLUTION
@@ -293,7 +326,7 @@ function broadcastConnectionStatus(status, message) {
   }
   updateTrayMenu();
 
-  if (mainWindow && !mainWindow.isDestroyed()) {
+  if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()) {
     mainWindow.webContents.send('connection-status', { status, message });
     mainWindow.webContents.send('service-state', latestState);
   }
@@ -386,11 +419,12 @@ function connectWebSocketWithBackoff() {
           latestState = {
             ...latestState,
             ...parsed.data,
+            version: CURRENT_VERSION,
             serviceRunning: true,
             handshakeVerified: true
           };
           updateTrayMenu();
-          if (mainWindow && !mainWindow.isDestroyed()) {
+          if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()) {
             mainWindow.webContents.send('service-state', latestState);
           }
         } else if (parsed.type === 'apps_list' && parsed.apps) {
@@ -423,28 +457,7 @@ function connectWebSocketWithBackoff() {
 
 function formatBackendCommand(cmd) {
   if (!cmd || typeof cmd !== 'object') return cmd;
-  switch (cmd.type) {
-    case 'lock_pc':
-      return { type: 'SYSTEM_POWER', action: 'LOCK' };
-    case 'sleep':
-      return { type: 'SYSTEM_POWER', action: 'SLEEP' };
-    case 'restart':
-      return { type: 'SYSTEM_POWER', action: 'RESTART' };
-    case 'shutdown':
-      return { type: 'SYSTEM_POWER', action: 'SHUTDOWN' };
-    case 'toggle_mute':
-      return { type: 'MEDIA_CONTROL', action: 'MUTE' };
-    case 'set_volume':
-      return { type: 'VOLUME_SET', level: cmd.volume };
-    case 'media_play_pause':
-      return { type: 'MEDIA_CONTROL', action: 'PLAY' };
-    case 'media_next':
-      return { type: 'MEDIA_CONTROL', action: 'NEXT' };
-    case 'media_prev':
-      return { type: 'MEDIA_CONTROL', action: 'PREV' };
-    default:
-      return cmd;
-  }
+  return cmd;
 }
 
 function sendIpcCommand(commandObj) {
@@ -467,10 +480,10 @@ function configureElectronLoginItem() {
   if (app.isPackaged) {
     try {
       app.setLoginItemSettings({
-        openAtLogin: true,
-        args: ['--hidden']
+        openAtLogin: appSettings.autoStart,
+        args: appSettings.autoStart ? ['--hidden'] : []
       });
-      logger.info('Registered Electron login item: openAtLogin=true, args=[--hidden]');
+      logger.info(`Registered Electron login item: openAtLogin=${appSettings.autoStart}`);
     } catch (err) {
       logger.error('Failed to configure login item settings:', err);
     }
@@ -497,7 +510,7 @@ async function checkForUpdates(manual = false) {
   return new Promise((resolve) => {
     try {
       const client = UPDATE_MANIFEST_URL.startsWith('https') ? https : http;
-      const req = client.get(UPDATE_MANIFEST_URL, { timeout: 4000 }, (res) => {
+      const req = client.get(UPDATE_MANIFEST_URL, { timeout: 10000 }, (res) => {
         if (res.statusCode !== 200) {
           resolve({ updateAvailable: false, currentVersion: CURRENT_VERSION, message: 'Server status ' + res.statusCode });
           return;
@@ -549,15 +562,25 @@ async function checkForUpdates(manual = false) {
   });
 }
 
-function downloadUpdatePayload(url) {
-  if (!url) return;
+function downloadUpdatePayload(url, redirectCount = 0) {
+  if (!url || redirectCount > 5) return;
   const tempDir = app.getPath('temp');
   const targetFile = path.join(tempDir, 'BeatzConnect_Update_Patch.exe');
 
   try {
-    const file = fs.createWriteStream(targetFile);
     const client = url.startsWith('https') ? https : http;
     client.get(url, (res) => {
+      if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
+        res.resume();
+        downloadUpdatePayload(res.headers.location, redirectCount + 1);
+        return;
+      }
+      if (res.statusCode !== 200) {
+        res.resume();
+        logger.warn(`[UpdateManager] Update download returned HTTP ${res.statusCode}`);
+        return;
+      }
+      const file = fs.createWriteStream(targetFile);
       res.pipe(file);
       file.on('finish', () => {
         file.close();
@@ -618,11 +641,29 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.js'),
       nodeIntegration: false,
       contextIsolation: true,
-      backgroundThrottling: false
+      backgroundThrottling: true
     }
   });
 
   mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'));
+
+  mainWindow.on('show', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('service-state', latestState);
+    }
+  });
+
+  mainWindow.on('restore', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('service-state', latestState);
+    }
+  });
+
+  mainWindow.on('focus', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('service-state', latestState);
+    }
+  });
 
   mainWindow.on('maximize', () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
@@ -636,13 +677,14 @@ function createWindow() {
     }
   });
 
-  // Do not kill backend when window closes; hide to system tray
+  // Do not kill backend when window closes; hide to system tray if enabled
   mainWindow.on('close', (event) => {
-    if (!isQuitting) {
+    if (!isQuitting && appSettings.closeToTray) {
       event.preventDefault();
       mainWindow.hide();
       logger.info('[Window] Window close intercepted. Minimized to system tray.');
-      if (tray) {
+      if (tray && !hasShownTrayBalloon && !latestState.doNotDisturb) {
+        hasShownTrayBalloon = true;
         tray.displayBalloon({
           title: 'BeatzConnect',
           content: 'Running in background. Click tray icon to open dashboard.',
@@ -691,21 +733,24 @@ function createSystemTray() {
     updateTrayMenu();
 
     tray.on('click', () => {
-      if (mainWindow) {
-        if (mainWindow.isVisible()) {
-          mainWindow.hide();
-        } else {
-          mainWindow.show();
-          mainWindow.focus();
-        }
+      if (!mainWindow) return;
+      if (mainWindow.isMinimized()) {
+        mainWindow.restore();
+        mainWindow.show();
+        mainWindow.focus();
+      } else if (mainWindow.isVisible()) {
+        mainWindow.hide();
+      } else {
+        mainWindow.show();
+        mainWindow.focus();
       }
     });
 
     tray.on('double-click', () => {
-      if (mainWindow) {
-        mainWindow.show();
-        mainWindow.focus();
-      }
+      if (!mainWindow) return;
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
     });
   } catch (err) {
     logger.warn('[Tray] Initialization warning:', err.message);
@@ -728,12 +773,17 @@ function updateTrayMenu() {
     }
 
     if (fs.existsSync(chosenIcon)) {
-      tray.setImage(nativeImage.createFromPath(chosenIcon));
+      const img = nativeImage.createFromPath(chosenIcon);
+      if (!img.isEmpty()) {
+        tray.setImage(img.resize({ width: 16, height: 16 }));
+      }
     }
 
     const statusText = latestState.isConnected
       ? `BeatzConnect: Connected (${latestState.deviceName || 'Phone'})`
-      : 'BeatzConnect: Not Connected';
+      : latestState.relayConnected
+        ? 'BeatzConnect: Relay Active (Awaiting Phone)'
+        : 'BeatzConnect: Service Running';
 
     tray.setToolTip(statusText);
 
@@ -742,6 +792,7 @@ function updateTrayMenu() {
         label: 'Open BeatzConnect Dashboard',
         click: () => {
           if (mainWindow) {
+            if (mainWindow.isMinimized()) mainWindow.restore();
             mainWindow.show();
             mainWindow.focus();
           }
@@ -754,17 +805,33 @@ function updateTrayMenu() {
       },
       { type: 'separator' },
       {
-        label: 'Lock PC',
-        click: () => sendIpcCommand({ type: 'lock_pc' })
+        label: 'Do Not Disturb',
+        type: 'checkbox',
+        checked: !!latestState.doNotDisturb,
+        click: () => sendIpcCommand({ type: 'toggle_dnd' })
       },
       {
-        label: 'Toggle Audio Mute',
+        label: 'Mute Audio',
+        type: 'checkbox',
+        checked: !!latestState.isMuted,
         click: () => sendIpcCommand({ type: 'toggle_mute' })
       },
       { type: 'separator' },
       {
         label: 'Check for Updates...',
-        click: () => checkForUpdates(true)
+        click: async () => {
+          const res = await checkForUpdates(true);
+          if (tray && res) {
+            const msg = res.updateAvailable
+              ? `New version v${res.latestVersion} is available!`
+              : `You are on the latest version (v${res.currentVersion || CURRENT_VERSION}).`;
+            tray.displayBalloon({
+              title: 'BeatzConnect Updates',
+              content: msg,
+              iconType: 'info'
+            });
+          }
+        }
       },
       {
         label: 'Exit BeatzConnect',
@@ -786,6 +853,7 @@ function updateTrayMenu() {
 // ─────────────────────────────────────────────────────────────
 app.whenReady().then(() => {
   logger.info('BeatzConnect app is ready. Initializing components...');
+  loadSettings();
   configureElectronLoginItem();
   createSystemTray();
   createWindow();
@@ -831,6 +899,20 @@ ipcMain.handle('get-state', () => latestState);
 ipcMain.handle('send-command', (event, cmd) => sendIpcCommand(cmd));
 ipcMain.handle('check-for-updates', async () => await checkForUpdates(true));
 ipcMain.handle('apply-update', () => applyDownloadedUpdate());
+ipcMain.handle('get-settings', () => ({ ...appSettings, version: CURRENT_VERSION, ipcPort: activeBackendPort }));
+ipcMain.handle('update-settings', (event, partial) => {
+  if (partial && typeof partial === 'object') {
+    if (typeof partial.autoStart === 'boolean') {
+      appSettings.autoStart = partial.autoStart;
+      configureElectronLoginItem();
+    }
+    if (typeof partial.closeToTray === 'boolean') {
+      appSettings.closeToTray = partial.closeToTray;
+    }
+    saveSettings();
+  }
+  return { ...appSettings, version: CURRENT_VERSION };
+});
 
 ipcMain.on('window-minimize', () => {
   if (mainWindow) mainWindow.minimize();
@@ -863,7 +945,14 @@ ipcMain.on('window-hide', () => {
 });
 
 ipcMain.on('window-close', () => {
-  if (mainWindow) mainWindow.hide();
+  if (mainWindow) {
+    if (appSettings.closeToTray) {
+      mainWindow.hide();
+    } else {
+      isQuitting = true;
+      app.quit();
+    }
+  }
 });
 
 ipcMain.on('app-quit', () => {

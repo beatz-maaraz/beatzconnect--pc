@@ -75,28 +75,29 @@ const pillBluetooth = document.getElementById('pillBluetooth');
 const valBt = document.getElementById('valBt');
 const pillHotspot = document.getElementById('pillHotspot');
 const valRelay = document.getElementById('valRelay');
+const pillMute = document.getElementById('pillMute');
+const valMute = document.getElementById('valMute');
+const pillMuteIconOn = document.getElementById('pillMuteIconOn');
+const pillMuteIconOff = document.getElementById('pillMuteIconOff');
 const btnToggleBluetooth = document.getElementById('btnToggleBluetooth');
 const btnToggleDnd = document.getElementById('btnToggleDnd');
+const btnSidebarMute = document.getElementById('btnSidebarMute');
+const sidebarMuteIconOn = document.getElementById('sidebarMuteIconOn');
+const sidebarMuteIconOff = document.getElementById('sidebarMuteIconOff');
+const phoneScreenWallpaper = document.getElementById('phoneScreenWallpaper');
+const heroWallpaperBg = document.getElementById('heroWallpaperBg');
+const wifiSignalBadge = document.getElementById('wifiSignalBadge');
+const cellSignalBadge = document.getElementById('cellSignalBadge');
 
-// Workstation Volume & Controls
-const volumeSlider = document.getElementById('volumeSlider');
-const volumeNumBadge = document.getElementById('volumeNumBadge');
-const btnToggleMute = document.getElementById('btnToggleMute');
-const muteIconSpeaker = document.getElementById('muteIconSpeaker');
-const muteIconMuted = document.getElementById('muteIconMuted');
-const muteLabel = document.getElementById('muteLabel');
-
-// PC Power Buttons
-const btnLockPc = document.getElementById('btnLockPc');
-const btnSleepPc = document.getElementById('btnSleepPc');
-const btnRestartPc = document.getElementById('btnRestartPc');
-const btnShutdownPc = document.getElementById('btnShutdownPc');
-
-// Telemetry Cells
-const telemetryHost = document.getElementById('telemetryHost');
-const telemetryUser = document.getElementById('telemetryUser');
-const telemetryIpc = document.getElementById('telemetryIpc');
-const telemetryRoomId = document.getElementById('telemetryRoomId');
+// Settings Elements
+const chkAutostart = document.getElementById('chkAutostart');
+const chkCloseTray = document.getElementById('chkCloseTray');
+const chkDndMode = document.getElementById('chkDndMode');
+const currentVerLabel = document.getElementById('currentVerLabel');
+const settingBackendDetails = document.getElementById('settingBackendDetails');
+const settingRelayBadge = document.getElementById('settingRelayBadge');
+let activeIpcPort = 28888;
+let isUpdateBannerActive = false;
 
 // Messages Elements
 const chatInput = document.getElementById('chatInput');
@@ -232,20 +233,16 @@ window.pcControlApi.onConnectionStatus?.((info) => {
   } else if (info.status === 'connecting') {
     if (statusDot) statusDot.className = 'status-dot disconnected';
     if (ipcStatusLabel) ipcStatusLabel.textContent = 'Not Connected';
-    if (telemetryIpc) telemetryIpc.textContent = 'Connecting...';
     appendLog('warning', info.message || 'Connecting to backend service...');
   } else {
     if (statusDot) statusDot.className = 'status-dot disconnected';
     if (ipcStatusLabel) ipcStatusLabel.textContent = 'Not Connected';
-    if (telemetryIpc) telemetryIpc.textContent = 'Disconnected';
   }
 });
 
 window.pcControlApi.onHandshakeVerified?.((data) => {
   const lat = data.latencyMs ? `${data.latencyMs}ms` : '<1ms';
-  if (telemetryIpc) {
-    telemetryIpc.textContent = `${lat} (${data.protocol || 'Loopback'})`;
-  }
+  if (data.port) activeIpcPort = data.port;
   if (currentState && currentState.isConnected) {
     if (statusDot) statusDot.className = 'status-dot';
     if (ipcStatusLabel) ipcStatusLabel.textContent = 'Connected';
@@ -257,52 +254,58 @@ window.pcControlApi.onHandshakeVerified?.((data) => {
 });
 
 // ─────────────────────────────────────────────────────────────
-// 6. HARDWARE & WORKSTATION ACTIONS
+// 6. QUICK AUDIO, DND & MEDIA ACTIONS
 // ─────────────────────────────────────────────────────────────
-btnLockPc?.addEventListener('click', () => {
-  appendLog('info', 'Command dispatched: lock_pc');
-  window.pcControlApi.sendCommand({ type: 'lock_pc' });
-});
-
-btnSleepPc?.addEventListener('click', () => {
-  if (confirm('Put workstation into Sleep mode?')) {
-    appendLog('warning', 'Command dispatched: sleep');
-    window.pcControlApi.sendCommand({ type: 'sleep' });
-  }
-});
-
-btnRestartPc?.addEventListener('click', () => {
-  if (confirm('Restart workstation immediately?')) {
-    appendLog('warning', 'Command dispatched: restart');
-    window.pcControlApi.sendCommand({ type: 'restart' });
-  }
-});
-
-btnShutdownPc?.addEventListener('click', () => {
-  if (confirm('Shutdown workstation?')) {
-    appendLog('error', 'Command dispatched: shutdown');
-    window.pcControlApi.sendCommand({ type: 'shutdown' });
-  }
-});
-
-// Volume & Mute Control
-volumeSlider?.addEventListener('input', (e) => {
-  isUserDraggingSlider = true;
-  const val = parseInt(e.target.value, 10);
-  if (volumeNumBadge) volumeNumBadge.textContent = `${val}%`;
-});
-
-volumeSlider?.addEventListener('change', (e) => {
-  isUserDraggingSlider = false;
-  const val = parseInt(e.target.value, 10);
-  appendLog('info', `Set master volume to ${val}%`);
-  window.pcControlApi.sendCommand({ type: 'set_volume', volume: val });
-});
-
-btnToggleMute?.addEventListener('click', () => {
-  appendLog('info', 'Toggled master audio mute');
+function handleToggleMute() {
+  const nextMuted = !(currentState && currentState.isMuted);
+  if (currentState) currentState.isMuted = nextMuted;
+  applyMuteUI(nextMuted);
+  appendLog('info', `Toggled master audio mute (${nextMuted ? 'Muted' : 'Unmuted'})`);
   window.pcControlApi.sendCommand({ type: 'toggle_mute' });
-});
+}
+
+function handleToggleDnd() {
+  const nextDnd = !(currentState && currentState.doNotDisturb);
+  if (currentState) currentState.doNotDisturb = nextDnd;
+  applyDndUI(nextDnd);
+  appendLog('info', `Do Not Disturb ${nextDnd ? 'enabled' : 'disabled'}`);
+  window.pcControlApi.sendCommand({ type: 'toggle_dnd', doNotDisturb: nextDnd });
+}
+
+function handleToggleBluetooth() {
+  const nextBt = !(currentState && currentState.bluetoothEnabled);
+  if (currentState) currentState.bluetoothEnabled = nextBt;
+  applyBluetoothUI(nextBt);
+  appendLog('info', `Bluetooth ${nextBt ? 'enabled' : 'disabled'}`);
+  window.pcControlApi.sendCommand({ type: 'toggle_bluetooth' });
+}
+
+function applyMuteUI(isMuted) {
+  btnSidebarMute?.classList.toggle('active', isMuted);
+  btnSidebarMute?.classList.toggle('muted', isMuted);
+  pillMute?.classList.toggle('active', isMuted);
+  if (sidebarMuteIconOff) sidebarMuteIconOff.style.display = isMuted ? 'block' : 'none';
+  if (sidebarMuteIconOn) sidebarMuteIconOn.style.display = isMuted ? 'none' : 'block';
+  if (pillMuteIconOff) pillMuteIconOff.style.display = isMuted ? 'block' : 'none';
+  if (pillMuteIconOn) pillMuteIconOn.style.display = isMuted ? 'none' : 'block';
+  if (valMute) valMute.textContent = isMuted ? 'Muted' : 'Unmuted';
+}
+
+function applyDndUI(isDnd) {
+  if (valDnd) valDnd.textContent = isDnd ? 'On' : 'Off';
+  btnToggleDnd?.classList.toggle('active', isDnd);
+  pillDnd?.classList.toggle('active', isDnd);
+  if (chkDndMode) chkDndMode.checked = isDnd;
+}
+
+function applyBluetoothUI(isBt) {
+  if (valBt) valBt.textContent = isBt ? 'Connected' : 'Off';
+  btnToggleBluetooth?.classList.toggle('active', isBt);
+  pillBluetooth?.classList.toggle('active', isBt);
+}
+
+btnSidebarMute?.addEventListener('click', handleToggleMute);
+pillMute?.addEventListener('click', handleToggleMute);
 
 // Media Controls
 btnMediaPlay?.addEventListener('click', () => {
@@ -319,11 +322,26 @@ btnMediaNext?.addEventListener('click', () => {
 });
 
 // Quick Toggles
-btnToggleDnd?.addEventListener('click', () => {
-  window.pcControlApi.sendCommand({ type: 'toggle_dnd' });
+btnToggleDnd?.addEventListener('click', handleToggleDnd);
+pillDnd?.addEventListener('click', handleToggleDnd);
+btnToggleBluetooth?.addEventListener('click', handleToggleBluetooth);
+pillBluetooth?.addEventListener('click', handleToggleBluetooth);
+
+// Settings Toggles
+chkAutostart?.addEventListener('change', async (e) => {
+  const enabled = !!e.target.checked;
+  await window.pcControlApi.updateSettings?.({ autoStart: enabled });
+  appendLog('info', `Windows startup launch ${enabled ? 'enabled' : 'disabled'}.`);
 });
-btnToggleBluetooth?.addEventListener('click', () => {
-  window.pcControlApi.sendCommand({ type: 'toggle_bluetooth' });
+
+chkCloseTray?.addEventListener('change', async (e) => {
+  const enabled = !!e.target.checked;
+  await window.pcControlApi.updateSettings?.({ closeToTray: enabled });
+  appendLog('info', `Close to system tray ${enabled ? 'enabled' : 'disabled'}.`);
+});
+
+chkDndMode?.addEventListener('change', () => {
+  handleToggleDnd();
 });
 
 // ─────────────────────────────────────────────────────────────
@@ -400,10 +418,16 @@ function renderState(state) {
   if (!state) return;
   currentState = state;
 
-  // Top Status Badge: Only show 'Connected' when device is connected
+  // Top Status Badge: Reflect phone connection or active relay/service
   if (state.isConnected) {
     if (statusDot) statusDot.className = 'status-dot';
     if (ipcStatusLabel) ipcStatusLabel.textContent = 'Connected';
+  } else if (state.serviceRunning && state.relayConnected) {
+    if (statusDot) statusDot.className = 'status-dot';
+    if (ipcStatusLabel) ipcStatusLabel.textContent = 'Relay Active';
+  } else if (state.serviceRunning) {
+    if (statusDot) statusDot.className = 'status-dot disconnected';
+    if (ipcStatusLabel) ipcStatusLabel.textContent = 'Awaiting Phone';
   } else {
     if (statusDot) statusDot.className = 'status-dot disconnected';
     if (ipcStatusLabel) ipcStatusLabel.textContent = 'Not Connected';
@@ -445,17 +469,41 @@ function renderState(state) {
     }
   }
 
+  // Phone Wallpaper
+  const rawWp = isConn ? String(state.phoneWallpaper || '').trim() : '';
+  if (rawWp) {
+    let wpUrl = '';
+    if (rawWp.startsWith('data:') || rawWp.startsWith('http://') || rawWp.startsWith('https://')) {
+      wpUrl = rawWp;
+    } else {
+      wpUrl = `data:image/jpeg;base64,${rawWp.replace(/\s+/g, '')}`;
+    }
+    if (phoneScreenWallpaper) phoneScreenWallpaper.style.backgroundImage = `url("${wpUrl}")`;
+    if (heroWallpaperBg) {
+      heroWallpaperBg.style.backgroundImage = `url("${wpUrl}")`;
+      heroWallpaperBg.classList.add('has-wallpaper');
+    }
+  } else {
+    if (phoneScreenWallpaper) phoneScreenWallpaper.style.backgroundImage = '';
+    if (heroWallpaperBg) {
+      heroWallpaperBg.style.backgroundImage = '';
+      heroWallpaperBg.classList.remove('has-wallpaper');
+    }
+  }
+
   // Battery Level & Charging Indicator
-  const battery = Math.max(0, Math.min(100, state.batteryPercentage ?? 100));
-  if (sidebarBatteryLabel) sidebarBatteryLabel.textContent = `${battery}%`;
+  const battery = isConn ? Math.max(0, Math.min(100, state.batteryPercentage ?? 0)) : 0;
+  if (sidebarBatteryLabel) sidebarBatteryLabel.textContent = isConn ? `${battery}%` : '--%';
   if (sidebarBatteryBar) {
     sidebarBatteryBar.style.width = `${battery}%`;
     sidebarBatteryBar.classList.remove('med', 'low');
-    if (battery <= 20) sidebarBatteryBar.classList.add('low');
-    else if (battery <= 50) sidebarBatteryBar.classList.add('med');
+    if (isConn) {
+      if (battery <= 20) sidebarBatteryBar.classList.add('low');
+      else if (battery <= 50) sidebarBatteryBar.classList.add('med');
+    }
   }
 
-  if (state.isCharging) {
+  if (isConn && state.isCharging) {
     if (sidebarChargingLightning) sidebarChargingLightning.style.display = 'block';
     if (ringBolt) ringBolt.style.display = 'block';
     if (ringBatteryState) ringBatteryState.textContent = 'Fast Charging';
@@ -466,31 +514,51 @@ function renderState(state) {
   }
 
   // Circular Ring Telemetry
-  if (ringBatteryNum) ringBatteryNum.textContent = `${battery}%`;
+  if (ringBatteryNum) ringBatteryNum.textContent = isConn ? `${battery}%` : '--%';
   if (ringProgress) {
     const circumference = 2 * Math.PI * 42; // ~263.89
-    const offset = circumference - (battery / 100) * circumference;
+    const offset = isConn ? circumference - (battery / 100) * circumference : circumference;
     ringProgress.style.strokeDashoffset = offset;
 
-    if (battery <= 20) ringProgress.style.stroke = '#EF4444';
+    if (!isConn) ringProgress.style.stroke = '#3f4756';
+    else if (battery <= 20) ringProgress.style.stroke = '#EF4444';
     else if (battery <= 50) ringProgress.style.stroke = '#F59E0B';
     else ringProgress.style.stroke = '#10B981';
   }
 
+  // Wi-Fi & Cellular Tower Signals
+  const wifiLvl = isConn ? Math.max(0, Math.min(4, state.wifiSignal ?? 4)) : 0;
+  const cellLvl = isConn ? Math.max(0, Math.min(4, state.cellularSignal ?? 4)) : 0;
+  wifiSignalBadge?.classList.toggle('signal-active', isConn && wifiLvl > 0);
+  cellSignalBadge?.classList.toggle('signal-active', isConn && cellLvl > 0);
+  wifiSignalBadge?.querySelectorAll('.wifi-arc').forEach(el => {
+    const lvl = parseInt(el.getAttribute('data-level') || '0', 10);
+    el.classList.toggle('dim', lvl > wifiLvl);
+  });
+  cellSignalBadge?.querySelectorAll('.cell-bar').forEach(el => {
+    const lvl = parseInt(el.getAttribute('data-level') || '0', 10);
+    el.classList.toggle('dim', lvl > cellLvl);
+  });
+  if (cellSignalBadge) {
+    cellSignalBadge.title = isConn ? `Cellular Signal: ${cellLvl}/4` : 'Cellular Signal: Disconnected';
+  }
+  if (wifiSignalBadge) {
+    wifiSignalBadge.title = isConn ? `Wi-Fi Signal: ${wifiLvl}/4` : 'Wi-Fi Signal: Disconnected';
+  }
+
   // Service & Local AP State
   if (state.serviceRunning) {
-    if (relayStatusText) relayStatusText.textContent = 'Local AP Active';
+    if (relayStatusText) relayStatusText.textContent = state.relayConnected ? 'Cloud Relay & AP Active' : 'Local AP Active';
     if (valRelay) valRelay.textContent = 'Port 8080';
-    if (telemetryRoomId) telemetryRoomId.textContent = 'Active (Port 8080)';
   } else {
     if (relayStatusText) relayStatusText.textContent = 'Service Offline';
     if (valRelay) valRelay.textContent = 'Offline';
-    if (telemetryRoomId) telemetryRoomId.textContent = 'Offline';
   }
 
-  // Toggles
-  if (valDnd) valDnd.textContent = state.doNotDisturb ? 'On' : 'Off';
-  if (valBt) valBt.textContent = state.bluetoothEnabled ? 'Connected' : 'Off';
+  // Toggles (DND, Bluetooth & Mute)
+  applyDndUI(!!state.doNotDisturb);
+  applyBluetoothUI(!!state.bluetoothEnabled);
+  applyMuteUI(!!state.isMuted);
 
   // Media Player
   if (state.currentTrack && mediaTitle) mediaTitle.textContent = state.currentTrack;
@@ -504,28 +572,28 @@ function renderState(state) {
     if (iconMediaPlay) iconMediaPlay.style.display = 'block';
   }
 
-  // Master Volume
-  if (!isUserDraggingSlider && typeof state.masterVolume === 'number' && volumeSlider) {
-    volumeSlider.value = state.masterVolume;
-    if (volumeNumBadge) volumeNumBadge.textContent = `${state.masterVolume}%`;
+  // Settings Details & Version Label
+  const appVer = state.version || '3.3.2';
+  if (currentVerLabel) {
+    currentVerLabel.textContent = `Current Version: v${appVer} • Automated remote patch verification`;
   }
-
-  // Audio Mute State
-  if (state.isMuted) {
-    btnToggleMute?.classList.add('active');
-    if (muteIconMuted) muteIconMuted.style.display = 'block';
-    if (muteIconSpeaker) muteIconSpeaker.style.display = 'none';
-    if (muteLabel) muteLabel.textContent = 'Muted';
-  } else {
-    btnToggleMute?.classList.remove('active');
-    if (muteIconMuted) muteIconMuted.style.display = 'none';
-    if (muteIconSpeaker) muteIconSpeaker.style.display = 'block';
-    if (muteLabel) muteLabel.textContent = 'Mute';
+  if (updateStatusBadge && !isUpdateBannerActive && updateStatusBadge.textContent !== 'Checking...') {
+    updateStatusBadge.textContent = `v${appVer} (Latest)`;
   }
-
-  // Workstation Telemetry Cells
-  if (state.machineName && telemetryHost) telemetryHost.textContent = state.machineName;
-  if (state.userName && telemetryUser) telemetryUser.textContent = state.userName;
+  if (settingBackendDetails) {
+    const pwrTxt = state.pcPowerStatus ? ` • PC Power: ${state.pcPowerStatus} (${state.pcBatteryPercentage ?? 100}%)` : '';
+    const relayTxt = state.relayConnected ? ` • Relay: ${state.relayRoomId || 'Connected'}` : ' • Relay: Offline';
+    settingBackendDetails.textContent = `Self-contained .NET 8 Service • IPC: ${activeIpcPort} • AP: 8080${relayTxt}${pwrTxt}`;
+  }
+  if (settingRelayBadge) {
+    if (state.serviceRunning && state.relayConnected) {
+      settingRelayBadge.textContent = 'Service + Relay Active';
+    } else if (state.serviceRunning) {
+      settingRelayBadge.textContent = 'Local Service Active';
+    } else {
+      settingRelayBadge.textContent = 'Service Offline';
+    }
+  }
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -539,15 +607,20 @@ btnCheckUpdatesNow?.addEventListener('click', async () => {
   if (updateStatusBadge) updateStatusBadge.textContent = 'Checking...';
   appendLog('info', 'Pinging remote manifest for update parity...');
   const res = await window.pcControlApi.checkForUpdates();
+  const curVer = (res && res.currentVersion) || (currentState && currentState.version) || '3.3.2';
   if (res && res.updateAvailable) {
     appendLog('warning', `New release found: v${res.latestVersion}`);
     if (updateStatusBadge) updateStatusBadge.textContent = `v${res.latestVersion} Available`;
     showUpdateBanner(`New Release v${res.latestVersion}`, res.releaseNotes, false);
+  } else if (res && (res.offline || res.timeout || res.error)) {
+    const reason = res.offline ? 'Offline' : (res.timeout ? 'Timeout' : 'Check Failed');
+    appendLog('warning', `Update check failed (${reason}): ${res.error || res.message || 'Unreachable'}`);
+    if (updateStatusBadge) updateStatusBadge.textContent = `${reason} (v${curVer})`;
   } else {
-    appendLog('success', 'Client is operating on the latest release build.');
-    if (updateStatusBadge) updateStatusBadge.textContent = 'Up to date (v3.0.0)';
+    appendLog('success', `Client is operating on the latest release build (v${curVer}).`);
+    if (updateStatusBadge) updateStatusBadge.textContent = `Up to date (v${curVer})`;
     setTimeout(() => {
-      if (updateStatusBadge) updateStatusBadge.textContent = 'v3.0.0 (Latest)';
+      if (updateStatusBadge) updateStatusBadge.textContent = `v${curVer} (Latest)`;
     }, 3000);
   }
 });
@@ -572,11 +645,13 @@ function showUpdateBanner(title, desc, isReady = false) {
 }
 
 window.pcControlApi.onUpdateAvailable?.((info) => {
+  isUpdateBannerActive = true;
   if (updateStatusBadge) updateStatusBadge.textContent = `v${info.latestVersion} Available`;
   showUpdateBanner(`Update Available: v${info.latestVersion}`, info.releaseNotes || 'Silent background patch downloading...', false);
 });
 
 window.pcControlApi.onUpdateReady?.((info) => {
+  isUpdateBannerActive = true;
   if (updateStatusBadge) updateStatusBadge.textContent = 'Update Ready to Install';
   showUpdateBanner(`Update Ready: v${info.latestVersion}`, 'Installer payload downloaded. Click to restart and apply patch.', true);
 });
@@ -591,6 +666,30 @@ window.addEventListener('DOMContentLoaded', async () => {
   try {
     const isMax = await window.pcControlApi.isMaximized?.();
     updateMaximizedUI(isMax);
+  } catch {}
+
+  // Load persisted settings & version
+  try {
+    const savedSettings = await window.pcControlApi.getSettings?.();
+    if (savedSettings) {
+      if (chkAutostart && typeof savedSettings.autoStart === 'boolean') {
+        chkAutostart.checked = savedSettings.autoStart;
+      }
+      if (chkCloseTray && typeof savedSettings.closeToTray === 'boolean') {
+        chkCloseTray.checked = savedSettings.closeToTray;
+      }
+      if (savedSettings.ipcPort) {
+        activeIpcPort = savedSettings.ipcPort;
+      }
+      if (savedSettings.version) {
+        if (currentVerLabel) {
+          currentVerLabel.textContent = `Current Version: v${savedSettings.version} • Automated remote patch verification`;
+        }
+        if (updateStatusBadge && !isUpdateBannerActive) {
+          updateStatusBadge.textContent = `v${savedSettings.version} (Latest)`;
+        }
+      }
+    }
   } catch {}
 
   // Immediate query of backend state upon launch (Phase 3 & 6)

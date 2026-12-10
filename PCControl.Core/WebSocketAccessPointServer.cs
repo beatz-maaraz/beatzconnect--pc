@@ -40,9 +40,32 @@ namespace PCControl.Core
         public double? sensitivity { get; set; }
         public bool? autoStart { get; set; }
         public string? deviceName { get; set; }
+        public string? name { get; set; }
+        public string? mobileName { get; set; }
+        public string? phoneName { get; set; }
         public string? model { get; set; }
         public int? battery { get; set; }
+        public int? batteryPercentage { get; set; }
+        public int? batteryLevel { get; set; }
         public bool? isCharging { get; set; }
+        public int? wifiSignal { get; set; }
+        public int? wifiLevel { get; set; }
+        public int? cellularSignal { get; set; }
+        public int? cellLevel { get; set; }
+        public int? signalStrength { get; set; }
+        public int? signal { get; set; }
+        public bool? bluetoothEnabled { get; set; }
+        public bool? bluetooth { get; set; }
+        public bool? doNotDisturb { get; set; }
+        public bool? dnd { get; set; }
+        public bool? isMuted { get; set; }
+        public bool? muted { get; set; }
+        public string? wallpaper { get; set; }
+        public string? phoneWallpaper { get; set; }
+        public string? wallpaperBase64 { get; set; }
+        public string? image { get; set; }
+        public string? data { get; set; }
+        public string? base64 { get; set; }
     }
 
     public class ConnectedDeviceInfo
@@ -50,8 +73,14 @@ namespace PCControl.Core
         public bool IsConnected { get; set; } = false;
         public string DeviceName { get; set; } = "No Mobile Device";
         public string Model { get; set; } = "Awaiting Pairing";
-        public int BatteryPercentage { get; set; } = 100;
+        public int BatteryPercentage { get; set; } = 0;
         public bool IsCharging { get; set; } = false;
+        public int WifiSignal { get; set; } = 4;
+        public int CellularSignal { get; set; } = 4;
+        public bool BluetoothEnabled { get; set; } = true;
+        public bool DoNotDisturb { get; set; } = false;
+        public bool IsMuted { get; set; } = false;
+        public string PhoneWallpaper { get; set; } = "";
         public string Endpoint { get; set; } = "";
         public DateTime LastSeen { get; set; } = DateTime.MinValue;
     }
@@ -211,6 +240,9 @@ namespace PCControl.Core
                     {
                         CurrentDevice.IsConnected = false;
                         CurrentDevice.DeviceName = "Disconnected";
+                        CurrentDevice.BatteryPercentage = 0;
+                        CurrentDevice.IsCharging = false;
+                        CurrentDevice.PhoneWallpaper = "";
                         CurrentDevice.Endpoint = "";
                         DeviceStateChanged?.Invoke(CurrentDevice);
                     }
@@ -544,9 +576,33 @@ namespace PCControl.Core
                     break;
 
                 case "lock":
+                case "lock_pc":
                     _hardware.LockScreen();
                     CommandExecuted?.Invoke(endpoint, "Screen Locked");
                     return JsonSerializer.Serialize(new { status = "ok", action = "locked" });
+
+                case "shutdown":
+                case "power_off":
+                    _hardware.ShutdownComputer();
+                    CommandExecuted?.Invoke(endpoint, "Power: shutdown");
+                    return JsonSerializer.Serialize(new { status = "ok", action = "shutdown" });
+
+                case "restart":
+                case "reboot":
+                    _hardware.RestartComputer();
+                    CommandExecuted?.Invoke(endpoint, "Power: restart");
+                    return JsonSerializer.Serialize(new { status = "ok", action = "restart" });
+
+                case "sleep":
+                    _hardware.SleepComputer();
+                    CommandExecuted?.Invoke(endpoint, "Power: sleep");
+                    return JsonSerializer.Serialize(new { status = "ok", action = "sleep" });
+
+                case "toggle_mute":
+                case "mute":
+                    _audio.ToggleMute();
+                    CommandExecuted?.Invoke(endpoint, $"Mute: {_audio.GetMute()}");
+                    return JsonSerializer.Serialize(new { status = "ok", mute = _audio.GetMute() });
 
                 case "unlock":
                 case "system_unlock":
@@ -654,18 +710,103 @@ namespace PCControl.Core
                 case "register":
                 case "telemetry":
                     CurrentDevice.IsConnected = true;
-                    if (!string.IsNullOrEmpty(cmd.deviceName)) CurrentDevice.DeviceName = cmd.deviceName;
+                    string? incomingName = !string.IsNullOrEmpty(cmd.deviceName) ? cmd.deviceName
+                        : !string.IsNullOrEmpty(cmd.mobileName) ? cmd.mobileName
+                        : !string.IsNullOrEmpty(cmd.phoneName) ? cmd.phoneName
+                        : cmd.name;
+                    if (!string.IsNullOrEmpty(incomingName)) CurrentDevice.DeviceName = incomingName;
                     if (!string.IsNullOrEmpty(cmd.model)) CurrentDevice.Model = cmd.model;
-                    if (cmd.battery.HasValue) CurrentDevice.BatteryPercentage = cmd.battery.Value;
+                    int? incomingBattery = cmd.battery ?? cmd.batteryPercentage ?? cmd.batteryLevel;
+                    if (incomingBattery.HasValue) CurrentDevice.BatteryPercentage = Math.Clamp(incomingBattery.Value, 0, 100);
                     if (cmd.isCharging.HasValue) CurrentDevice.IsCharging = cmd.isCharging.Value;
+                    int? incomingWifi = cmd.wifiSignal ?? cmd.wifiLevel;
+                    if (incomingWifi.HasValue) CurrentDevice.WifiSignal = NormalizeSignalBars(incomingWifi.Value);
+                    int? incomingCell = cmd.cellularSignal ?? cmd.cellLevel ?? cmd.signalStrength ?? cmd.signal;
+                    if (incomingCell.HasValue) CurrentDevice.CellularSignal = NormalizeSignalBars(incomingCell.Value);
+                    bool? incomingBt = cmd.bluetoothEnabled ?? cmd.bluetooth;
+                    if (incomingBt.HasValue) CurrentDevice.BluetoothEnabled = incomingBt.Value;
+                    bool? incomingDnd = cmd.doNotDisturb ?? cmd.dnd;
+                    if (incomingDnd.HasValue)
+                    {
+                        CurrentDevice.DoNotDisturb = incomingDnd.Value;
+                        _hardware.SetDoNotDisturb(incomingDnd.Value);
+                    }
+                    bool? incomingMute = cmd.isMuted ?? cmd.muted;
+                    if (incomingMute.HasValue) CurrentDevice.IsMuted = incomingMute.Value;
+                    string? incomingWallpaper = FirstNonEmpty(cmd.phoneWallpaper, cmd.wallpaper, cmd.wallpaperBase64, cmd.image, cmd.data, cmd.base64);
+                    if (!string.IsNullOrEmpty(incomingWallpaper)) CurrentDevice.PhoneWallpaper = incomingWallpaper;
+
                     CurrentDevice.Endpoint = endpoint;
                     CurrentDevice.LastSeen = DateTime.UtcNow;
                     DeviceStateChanged?.Invoke(CurrentDevice);
                     CommandExecuted?.Invoke(endpoint, $"Registered Device: {CurrentDevice.DeviceName} ({CurrentDevice.BatteryPercentage}%)");
                     return JsonSerializer.Serialize(new { status = "ok", message = "device_registered" });
 
+                case "phone_wallpaper":
+                case "wallpaper":
+                    string? wp = FirstNonEmpty(cmd.phoneWallpaper, cmd.wallpaper, cmd.wallpaperBase64, cmd.image, cmd.data, cmd.base64);
+                    if (!string.IsNullOrEmpty(wp))
+                    {
+                        CurrentDevice.PhoneWallpaper = wp;
+                        CurrentDevice.LastSeen = DateTime.UtcNow;
+                        DeviceStateChanged?.Invoke(CurrentDevice);
+                    }
+                    return JsonSerializer.Serialize(new { status = "ok", message = "phone_wallpaper_updated" });
+
+                case "toggle_dnd":
+                case "set_dnd":
+                case "dnd":
+                    bool targetDnd = cmd.doNotDisturb ?? cmd.dnd ?? !CurrentDevice.DoNotDisturb;
+                    CurrentDevice.DoNotDisturb = targetDnd;
+                    _hardware.SetDoNotDisturb(targetDnd);
+                    DeviceStateChanged?.Invoke(CurrentDevice);
+                    CommandExecuted?.Invoke(endpoint, $"DND: {targetDnd}");
+                    return JsonSerializer.Serialize(new { status = "ok", doNotDisturb = targetDnd });
+
+                case "toggle_bluetooth":
+                case "set_bluetooth":
+                case "bluetooth":
+                    bool targetBt = cmd.bluetoothEnabled ?? cmd.bluetooth ?? !CurrentDevice.BluetoothEnabled;
+                    CurrentDevice.BluetoothEnabled = targetBt;
+                    DeviceStateChanged?.Invoke(CurrentDevice);
+                    CommandExecuted?.Invoke(endpoint, $"Bluetooth: {targetBt}");
+                    return JsonSerializer.Serialize(new { status = "ok", bluetoothEnabled = targetBt });
+
+                case "get_pc_battery":
+                case "pc_battery":
+                case "get_battery":
+                case "battery_status":
+                case "laptop_battery":
+                case "get_laptop_battery":
+                case "get_power_status":
+                case "pc_power_status":
+                case "power_status":
+                case "get_power_details":
+                case "pc_power_details":
+                case "get_pc_status":
+                case "pc_status":
+                case "laptop_status":
+                case "get_system_status":
+                    var pwr = _hardware.GetPcPowerStatus();
+                    return JsonSerializer.Serialize(new
+                    {
+                        status = "ok",
+                        type = "PC_POWER_STATUS",
+                        isPowerOn = true,
+                        hasBattery = pwr.hasBattery,
+                        batteryPercentage = pwr.batteryPercentage,
+                        isCharging = pwr.isCharging,
+                        acOnline = pwr.acOnline,
+                        powerStatus = pwr.powerStatus,
+                        powerState = pwr.powerState,
+                        batteryLifeRemainingSeconds = pwr.batteryLifeRemainingSeconds,
+                        doNotDisturb = CurrentDevice.DoNotDisturb || _hardware.GetDoNotDisturb(),
+                        timestamp = DateTime.UtcNow.ToString("O")
+                    });
+
                 case "battery":
-                    if (cmd.battery.HasValue) CurrentDevice.BatteryPercentage = cmd.battery.Value;
+                    int? bat = cmd.battery ?? cmd.batteryPercentage ?? cmd.batteryLevel;
+                    if (bat.HasValue) CurrentDevice.BatteryPercentage = Math.Clamp(bat.Value, 0, 100);
                     if (cmd.isCharging.HasValue) CurrentDevice.IsCharging = cmd.isCharging.Value;
                     CurrentDevice.LastSeen = DateTime.UtcNow;
                     DeviceStateChanged?.Invoke(CurrentDevice);
@@ -722,6 +863,31 @@ namespace PCControl.Core
             }
 
             return "OK";
+        }
+
+        private static string? FirstNonEmpty(params string?[] values)
+        {
+            foreach (var v in values)
+            {
+                if (!string.IsNullOrWhiteSpace(v)) return v;
+            }
+            return null;
+        }
+
+        public static int NormalizeSignalBars(int value)
+        {
+            if (value < 0)
+            {
+                // RSSI dBm
+                if (value >= -60) return 4;
+                if (value >= -75) return 3;
+                if (value >= -90) return 2;
+                if (value >= -105) return 1;
+                return 0;
+            }
+            if (value <= 4) return value;
+            if (value <= 100) return Math.Clamp((int)Math.Ceiling(value / 25.0), 1, 4);
+            return 4;
         }
 
         private static MouseButton ResolveButton(string? btn)

@@ -61,6 +61,7 @@ namespace PCControl.Service
                 {
                     _localIpcServer.UpdateRelayState(connected, _relay.RoomId);
                 };
+                _localIpcServer.DndChanged += _ => _relay.SendPcStateToRelay();
                 _relay.Start();
             }
             catch (Exception ex)
